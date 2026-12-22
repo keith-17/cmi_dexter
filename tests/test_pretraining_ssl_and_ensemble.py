@@ -32,8 +32,8 @@ from utils import (  # noqa: E402
     MultiBranchEnsemble,
     MultiBranchTSAIClassifier,
     MultiModalSequenceExtractor,
-    NoopOptions,
     SKOPT_AVAILABLE,
+    SignalDescriptorOptions,
     TSAugmentor,
     make_synthetic_cmi_df,
     run_validation_searches,
@@ -44,7 +44,7 @@ def _fast_clf(**overrides):
     ext = MultiModalSequenceExtractor(
         window_seconds=0.4,
         static_backend="none",
-        noop=NoopOptions(motion_stats="basic", periodicity="acf_cadence", min_samples=8),
+        signal_descriptors=SignalDescriptorOptions(motion_stats="basic", periodicity="acf_cadence", min_samples=8),
         tof_modes="pooled_stats",
     )
     aug = TSAugmentor(prob=0.0, random_state=42)

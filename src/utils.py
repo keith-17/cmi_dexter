@@ -104,7 +104,6 @@ try:
         InvalidParams,
         MetricEnvelope,
         MultiScaleCell,
-        NoopOptions,
         OrientationPostureCell,
         PhysicsKernel,
         SeglearnBackend,
@@ -238,7 +237,6 @@ except ImportError:
         InvalidParams,
         MetricEnvelope,
         MultiScaleCell,
-        NoopOptions,
         OrientationPostureCell,
         PhysicsKernel,
         SeglearnBackend,
@@ -379,48 +377,10 @@ def _pipe_modes(
 
 
 # ---------------------------------------------------------------------------
-# 2-3. Signal descriptor backward-compatible aliases (delegating to signal_descriptors)
+# 2-3. Signal descriptor aliases (delegating to base_utils)
 # ---------------------------------------------------------------------------
 
-_LEGACY_NOOP_MOTION_ATOMS = LEGACY_MOTION_ATOMS
-_KIMITCH_MOTION_ATOMS = EXTENDED_MOTION_ATOMS
-NOOP_MOTION_ATOMS = DYNAMIC_KINEMATIC_ATOMS
-NOOP_SPECTRAL_ATOMS = HANN_SPECTRAL_ATOMS
-NOOP_PERIODICITY_MODES = PERIODICITY_MODES
-NOOP_QUALITY_MODES = QUALITY_MODES
-NOOP_SIGNALS = DESCRIPTOR_SIGNALS
-NOOP_POWER_BRANCHES = POWER_BRANCHES
-NOOP_MOTION_MODES = MOTION_DESCRIPTOR_MODES
-NOOP_SPECTRAL_MODES = SPECTRAL_DESCRIPTOR_MODES
-
-noop_subset_modes = descriptor_subset_modes
-inactive_noop_parameters = inactive_descriptor_parameters
 cadence_estimate = acf_cadence_estimate
-kimmitch_acf_estimate = acf_parabolic_fundamental
-
-
-def noop_imu_window(
-    src: Mapping[str, np.ndarray],
-    fs: float,
-    options: SignalDescriptorOptions,
-    *,
-    naming_mode: str = "legacy",
-):
-    """Backward-compatible wrapper around ``signal_descriptors.summarize_imu_window``."""
-    return summarize_imu_window(src, fs, options, naming_mode=naming_mode)
-
-
-def noop_power_window(
-    values: np.ndarray,
-    observed: np.ndarray,
-    fs: float,
-    options: SignalDescriptorOptions,
-    prefix: str,
-    *,
-    naming_mode: str = "legacy",
-):
-    """Backward-compatible wrapper around ``signal_descriptors.summarize_branch_window``."""
-    return summarize_branch_window(values, observed, fs, options, prefix, naming_mode=naming_mode)
 
 
 # ---------------------------------------------------------------------------
@@ -458,7 +418,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
     """
 
     def __init__(
-        self, noop=None,
+        self, signal_descriptors=None,
         # --- rates (Hz) ---
         row_sampling_rate=100.0, align_mode="time", resample_method="poly",
         imu_native_sampling_rate=100.0, rot_native_sampling_rate=100.0,
@@ -491,7 +451,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         baseline_mode="none",
         min_observed_fraction=0.0,
         scale_observed_only=False,
-        descriptor_naming="legacy",
+        descriptor_naming="canonical",
         window_seconds_list=None,
         sequence_aggregation_features=False,
         orientation_features=False,
@@ -503,7 +463,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         events_complexity_features=False,
         extra_feature_families=None,
     ):
-        self.noop = noop
+        self.signal_descriptors = signal_descriptors
         self.row_sampling_rate = row_sampling_rate
         self.align_mode = align_mode
         self.resample_method = resample_method
@@ -563,26 +523,26 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         self.events_complexity_features = events_complexity_features
         self.extra_feature_families = extra_feature_families
 
-    # -- sklearn plumbing: ``noop__*`` parameters configure SignalDescriptorOptions --
+    # -- sklearn plumbing: ``signal_descriptors__*`` parameters configure SignalDescriptorOptions --
     def get_params(self, deep=True):
         params = super().get_params(deep=deep)
-        if deep and self.noop is None:
-            params.update({f"noop__{k}": v for k, v in NoopOptions().get_params(deep=True).items()})
+        if deep and self.signal_descriptors is None:
+            params.update({f"signal_descriptors__{k}": v for k, v in SignalDescriptorOptions().get_params(deep=True).items()})
         return params
 
     def set_params(self, **params):
-        if any(name.startswith("noop__") for name in params) and params.get("noop", self.noop) is None:
+        if any(name.startswith("signal_descriptors__") for name in params) and params.get("signal_descriptors", self.signal_descriptors) is None:
             params = dict(params)
-            params["noop"] = NoopOptions()
+            params["signal_descriptors"] = SignalDescriptorOptions()
         return super().set_params(**params)
 
     # -- configuration helpers --------------------------------------------------
-    def noop_options(self) -> Optional[NoopOptions]:
-        if self.noop is None:
+    def signal_descriptor_options(self) -> Optional[SignalDescriptorOptions]:
+        if self.signal_descriptors is None:
             return None
-        if not (isinstance(self.noop, SignalDescriptorOptions) or type(self.noop).__name__ in {"NoopOptions", "SignalDescriptorOptions"}):
-            raise InvalidParams("noop must be None or SignalDescriptorOptions / NoopOptions")
-        return self.noop if self.noop.enabled() else None
+        if not (isinstance(self.signal_descriptors, SignalDescriptorOptions) or type(self.signal_descriptors).__name__ == "SignalDescriptorOptions"):
+            raise InvalidParams("signal_descriptors must be None or SignalDescriptorOptions")
+        return self.signal_descriptors if self.signal_descriptors.enabled() else None
 
     def active_modalities(self) -> set:
         mods = _pipe_modes(self.modalities, MODALITIES, name="modalities")
@@ -697,14 +657,14 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         for name, rate in rates.items():
             if self.window_lengths()[name] < 4:
                 raise InvalidParams(f"window_seconds is too short for the {name} branch at {rate:g} Hz")
-        opts = self.noop_options()
+        opts = self.signal_descriptor_options()
         if opts is not None:
             opts.validate(rates["imu"])
         return self
 
     def _imu_plan(self):
         acc, rot, _, _, static = self._modes()
-        opts = self.noop_options()
+        opts = self.signal_descriptor_options()
         motion, spectral = opts.mode_names() if opts else (set(), set())
         signal_used = bool(opts) and (opts.periodicity is not None or bool(spectral) or opts.quality is not None)
         preset = self.imu_feature_preset
@@ -1251,8 +1211,8 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         }
         return backend.compute_features(sources, cfg)
 
-    def _noop_features(self, chunks):
-        opts = self.noop_options()
+    def _signal_descriptor_features(self, chunks):
+        opts = self.signal_descriptor_options()
         if opts is None:
             return {}, None
         rates = chunks["rates"]
@@ -1301,12 +1261,12 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             rows.append([feats[k] for k in keys])
             reports.append(report)
         if schema is None:
-            schema = self._noop_schema_probe(chunks)
+            schema = self._signal_descriptor_schema_probe(chunks)
         arr = np.asarray(rows, dtype=np.float32).reshape(len(rows), len(schema))
         return {name: arr[:, j] for j, name in enumerate(schema)}, (reports if opts.quality is not None else None)
 
-    def _noop_schema_probe(self, chunks):
-        opts = self.noop_options()
+    def _signal_descriptor_schema_probe(self, chunks):
+        opts = self.signal_descriptor_options()
         fs = chunks["rates"]["imu"]
         L = 32
         naming_mode = str(self.descriptor_naming)
@@ -1388,10 +1348,10 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                     )
         generic = list(columns)
 
-        # 2. Modular scientific signal descriptors (legacy noop_* or canonical naming)
-        noop_cols, reports = self._noop_features(chunks)
-        columns.update(noop_cols)
-        for feat_name in noop_cols:
+        # 2. Modular scientific signal descriptors
+        descriptor_cols, reports = self._signal_descriptor_features(chunks)
+        columns.update(descriptor_cols)
+        for feat_name in descriptor_cols:
             canon = LEGACY_TO_CANONICAL.get(feat_name, feat_name)
             legacy = CANONICAL_TO_LEGACY.get(feat_name, feat_name if feat_name.startswith("noop_") else None)
             manifest.add(
@@ -1497,13 +1457,13 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         out.update(
             static=matrix,
             static_names=names,
-            noop_feature_names=list(noop_cols),
+            descriptor_feature_names=list(descriptor_cols),
             generic_feature_names=generic,
             domain_feature_names=list(family_cols),
             feature_manifest=manifest,
         )
         if reports is not None:
-            out["noop_quality"] = reports
+            out["descriptor_quality"] = reports
         return out
 
     # -- scaling -----------------------------------------------------------------
@@ -1537,7 +1497,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         std = static.std(axis=0) if len(static) else np.ones(static.shape[1])
         self.static_scaler_ = (mean.astype(np.float32), np.where(std > 1e-6, std, 1.0).astype(np.float32))
         self.static_names_ = list(chunks["static_names"])
-        self.noop_feature_names_ = list(chunks["noop_feature_names"])
+        self.descriptor_feature_names_ = list(chunks["descriptor_feature_names"])
         if "feature_manifest" in chunks:
             self.feature_manifest_ = chunks["feature_manifest"]
         return self
@@ -2407,9 +2367,9 @@ _add_select_finetuning_sequences()
 
 
 class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
-    """Sklearn-compatible multimodal time-series classifier built on ``tsai``, ``tsaug``, and ``tsfel``/``tsfresh`` + ``NOOP``.
+    """Sklearn-compatible multimodal time-series classifier built on ``tsai``, ``tsaug``, and ``tsfel``/``tsfresh`` + ``signal_descriptors``.
 
-    Forwards ``extractor__*`` (including ``extractor__noop__*``) and ``augmentor__*`` via
+    Forwards ``extractor__*`` (including ``extractor__signal_descriptors__*``) and ``augmentor__*`` via
     ``get_params`` / ``set_params`` so a single ``Pipeline([('estimator', clf)])`` exposes
     every hyperparameter in one unified namespace.
     """
@@ -2614,7 +2574,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         params = super().get_params(deep=deep)
         if deep:
             if self.extractor is None:
-                ext = MultiModalSequenceExtractor(noop=NoopOptions())
+                ext = MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions())
                 params.update({f"extractor__{k}": v for k, v in ext.get_params(deep=True).items()})
             if self.augmentor is None:
                 aug = TSAugmentor()
@@ -2624,7 +2584,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
     def set_params(self, **params):
         params = dict(params)
         if any(k.startswith("extractor__") for k in params) and params.get("extractor", self.extractor) is None:
-            params["extractor"] = MultiModalSequenceExtractor(noop=NoopOptions())
+            params["extractor"] = MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions())
         if any(k.startswith("augmentor__") for k in params) and params.get("augmentor", self.augmentor) is None:
             params["augmentor"] = TSAugmentor()
         for key, val in list(params.items()):
@@ -2634,9 +2594,9 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
     # -- validation -----------------------------------------------------------
     def _build_subcomponents(self) -> Tuple[MultiModalSequenceExtractor, TSAugmentor]:
-        ext = clone(self.extractor) if self.extractor is not None else MultiModalSequenceExtractor(noop=NoopOptions())
-        if ext.noop is None:
-            ext.noop = NoopOptions()
+        ext = clone(self.extractor) if self.extractor is not None else MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions())
+        if ext.signal_descriptors is None:
+            ext.signal_descriptors = SignalDescriptorOptions()
         aug = clone(self.augmentor) if self.augmentor is not None else TSAugmentor(random_state=self.random_state)
         ext.validate()
         aug.validate()
@@ -2778,7 +2738,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             self.train_sequence_ids_ = seq_ids
             self.preprocessing_sequence_ids_ = seq_ids
             self.validation_sequence_ids_ = pd.Index([], name=seq_col)
-            return X, X.iloc[0:0].copy(), labels, labels.iloc[0:0]
+            return X, X.loc[X.index[:0]].copy(), labels, labels.loc[labels.index[:0]]
 
         if groups is not None and groups.nunique() >= 2:
             splitter = GroupShuffleSplit(n_splits=1, test_size=val_frac, random_state=int(self.random_state))
@@ -2865,7 +2825,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 train_chunks = self.extractor_.scale(feat_fit)
             if self.verbose and int(self.verbose) > 0:
                 print(f"  [feature selection] kept {len(keep)} static features (top_k={self.static_top_k})", flush=True)
-        self.noop_feature_names_ = list(self.extractor_.noop_feature_names_)
+        self.descriptor_feature_names_ = list(self.extractor_.descriptor_feature_names_)
         self.static_feature_names_ = list(self.extractor_.static_names_)
         self.feature_manifest_ = getattr(self.extractor_, "feature_manifest_", None)
 
@@ -3241,14 +3201,14 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         raw_params = self.get_params(deep=True)
         leaf_params = {
             k: v for k, v in raw_params.items()
-            if k not in {"extractor", "augmentor", "extractor__noop"}
+            if k not in {"extractor", "augmentor", "extractor__signal_descriptors"}
         }
         ext = self.extractor_
         extractor_state = {
             "scalers": {k: [np.asarray(m).tolist(), np.asarray(s).tolist()] for k, (m, s) in ext.scalers_.items()},
             "static_scaler": [np.asarray(ext.static_scaler_[0]).tolist(), np.asarray(ext.static_scaler_[1]).tolist()],
             "static_names": list(ext.static_names_),
-            "noop_feature_names": list(ext.noop_feature_names_),
+            "descriptor_feature_names": list(ext.descriptor_feature_names_),
             "channel_names": {k: list(v) for k, v in getattr(ext, "channel_names_", {}).items()},
             "rates": {k: float(v) for k, v in getattr(ext, "rates_", {}).items()},
         }
@@ -3315,7 +3275,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             payload = torch.load(b_dir / "weights.pt", map_location="cpu")
 
         est = cls(
-            extractor=MultiModalSequenceExtractor(noop=NoopOptions()),
+            extractor=MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions()),
             augmentor=TSAugmentor(),
         )
         valid_keys = set(est.get_params(deep=True))
@@ -3342,7 +3302,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         ss0, ss1 = ext_state["static_scaler"]
         est.extractor_.static_scaler_ = (np.asarray(ss0, dtype=np.float32), np.asarray(ss1, dtype=np.float32))
         est.extractor_.static_names_ = list(ext_state["static_names"])
-        est.extractor_.noop_feature_names_ = list(ext_state["noop_feature_names"])
+        est.extractor_.descriptor_feature_names_ = list(ext_state["descriptor_feature_names"])
         est.extractor_.channel_names_ = {k: list(v) for k, v in ext_state.get("channel_names", {}).items()}
         est.extractor_.rates_ = {k: float(v) for k, v in ext_state.get("rates", {}).items()}
 
@@ -3350,7 +3310,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         est.le_ = LabelEncoder()
         est.le_.classes_ = np.asarray(classes, dtype=object)
         est.classes_ = est.le_.classes_
-        est.noop_feature_names_ = list(est.extractor_.noop_feature_names_)
+        est.descriptor_feature_names_ = list(est.extractor_.descriptor_feature_names_)
         est.static_feature_names_ = list(est.extractor_.static_names_)
 
         branch_specs = {str(k): (int(v[0]), int(v[1])) for k, v in cfg["branch_specs"].items()}
@@ -3551,7 +3511,7 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
         verbose: int,
     ) -> MultiBranchTSAIClassifier:
         est = MultiBranchTSAIClassifier(
-            extractor=MultiModalSequenceExtractor(noop=NoopOptions()),
+            extractor=MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions()),
             augmentor=TSAugmentor(),
         )
         merged: Dict[str, Any] = {}
@@ -3669,12 +3629,16 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
             init,
             method="SLSQP",
             bounds=[(0.0, 1.0)] * k,
-            constraints=({"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}),
+            constraints=({"type": "eq", "fun": self._weights_sum_to_one},),
         )
         w_opt = np.clip(res.x if res.success else init, 0.0, 1.0)
         if w_opt.sum() <= 0:
             return init
         return w_opt / w_opt.sum()
+
+    @staticmethod
+    def _weights_sum_to_one(weights: np.ndarray) -> float:
+        return float(np.sum(weights) - 1.0)
 
     def _tune_binary_threshold(
         self, proba: np.ndarray, y_true_str: pd.Series, classes: Sequence[str],
@@ -3766,7 +3730,7 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
         self.validate()
         seq_order = pd.Index(X[self.sequence_col].astype(str).unique(), name=self.sequence_col)
         ref_helper = MultiBranchTSAIClassifier(
-            extractor=MultiModalSequenceExtractor(noop=NoopOptions()),
+            extractor=MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions()),
             primary_target=self.primary_target,
             validation_group_column=self.validation_group_column,
         )
@@ -3891,7 +3855,7 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
         try:
             preds = self.predict(X)
             ref_helper = MultiBranchTSAIClassifier(
-                extractor=MultiModalSequenceExtractor(noop=NoopOptions()),
+                extractor=MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions()),
                 primary_target=self.primary_target,
                 validation_group_column=self.validation_group_column,
             )
@@ -4055,37 +4019,6 @@ def competition_score(
     }
 
 
-def simulate_hidden_test_nullification(
-    X_df: pd.DataFrame,
-    null_fraction: float = 0.5,
-    random_state: int = 42,
-    sequence_col: str = SEQ_COL,
-) -> pd.DataFrame:
-    """Simulate the Kaggle hidden test set by nullifying Thermopile and ToF for 50% of sequences.
-
-    Deterministically selects ``round(null_fraction * n_sequences)`` sequences in ``X_df``
-    and replaces all ``thm_*`` and ``tof_*`` columns for those sequences with ``np.nan``.
-    """
-    if not 0.0 <= float(null_fraction) <= 1.0:
-        raise ValueError("null_fraction must be in [0, 1]")
-    out = X_df.copy()
-    seq_ids = pd.Index(out[sequence_col].astype(str).unique())
-    n_seq = len(seq_ids)
-    n_null = int(round(n_seq * float(null_fraction)))
-    if 0 < float(null_fraction) < 1.0 and n_seq >= 2:
-        n_null = max(1, min(n_seq - 1, n_null))
-    rng = np.random.default_rng(int(random_state))
-    chosen_idx = np.sort(rng.choice(n_seq, size=n_null, replace=False)) if n_null > 0 else np.empty(0, dtype=int)
-    null_seqs = set(seq_ids[chosen_idx])
-    sensor_cols = [c for c in out.columns if c.startswith("thm_") or c.startswith("tof_")]
-    if null_seqs and sensor_cols:
-        mask = out[sequence_col].astype(str).isin(null_seqs)
-        out.loc[mask, sensor_cols] = np.nan
-    out.attrs["nullified_sequence_ids"] = sorted(null_seqs)
-    out.attrs["null_fraction"] = float(null_fraction)
-    return out
-
-
 def _sequence_level_truth(y_df: Any, target_col: str, seq_index: Optional[pd.Index] = None) -> pd.DataFrame:
     if isinstance(y_df, pd.DataFrame):
         if SEQ_COL in y_df.columns:
@@ -4110,14 +4043,8 @@ def evaluate_holdout(
     y_pred: Any,
     target_col: str = "bfrb",
     verbose: bool = True,
-    *,
-    model: Optional[Any] = None,
-    X_test: Optional[pd.DataFrame] = None,
-    simulate_hidden_test: bool = True,
-    null_fraction: float = 0.5,
-    random_state: int = 42,
 ) -> Dict[str, Any]:
-    """Evaluate holdout predictions with both the normal competition score and the 50%-nullified hidden-test simulation."""
+    """Evaluate holdout predictions using the competition metric."""
     pred_index = y_pred.index if isinstance(y_pred, pd.Series) else None
     seq_y = _sequence_level_truth(y_test_df, target_col, seq_index=pred_index)
     y_true = seq_y[target_col].astype(str)
@@ -4137,70 +4064,23 @@ def evaluate_holdout(
             "gesture_f1": macro_f1,
         })
 
-    if simulate_hidden_test and model is not None and X_test is not None and len(X_test):
-        X_null = simulate_hidden_test_nullification(
-            X_test, null_fraction=null_fraction, random_state=random_state,
-        )
-        y_pred_null = model.predict(X_null)
-        seq_y_null = _sequence_level_truth(
-            y_test_df, target_col,
-            seq_index=y_pred_null.index if isinstance(y_pred_null, pd.Series) else pred_index,
-        )
-        y_true_null = seq_y_null[target_col].astype(str)
-        y_pred_null_s = pd.Series(np.asarray(y_pred_null), index=y_true_null.index, name=target_col).astype(str)
-        y_bin_null = seq_y_null["is_target"].astype(int) if "is_target" in seq_y_null.columns else None
-        hidden_macro = float(f1_score(y_true_null, y_pred_null_s, average="macro", zero_division=0))
-        if target_col == "bfrb":
-            hidden_comp = competition_score(y_true_null, y_pred_null_s, y_true_binary=y_bin_null)
-        else:
-            hidden_comp = {
-                "competition_score": hidden_macro,
-                "binary_f1": hidden_macro,
-                "gesture_f1": hidden_macro,
-            }
-        results.update({
-            "hidden_test_competition_score": float(hidden_comp["competition_score"]),
-            "hidden_test_binary_f1": float(hidden_comp["binary_f1"]),
-            "hidden_test_gesture_f1": float(hidden_comp["gesture_f1"]),
-            "hidden_test_macro_f1": float(hidden_macro),
-            "nullified_sequence_ids": list(X_null.attrs.get("nullified_sequence_ids", [])),
-            "nullified_sequence_count": len(X_null.attrs.get("nullified_sequence_ids", [])),
-            "total_holdout_sequences": int(X_test[SEQ_COL].nunique()) if SEQ_COL in X_test else len(y_true_null),
-            "hidden_test_null_fraction": float(null_fraction),
-        })
-
     if verbose:
-        print(f"Holdout Normal Competition Score: {results['competition_score']:.4f} "
+        print(f"Holdout Competition Score: {results['competition_score']:.4f} "
               f"(Binary F1: {results['binary_f1']:.4f}, Gesture Macro F1: {results['gesture_f1']:.4f}, "
               f"Overall Macro F1: {results['macro_f1']:.4f})")
-        if "hidden_test_competition_score" in results:
-            print(f"Holdout Hidden-Test Competition Score (50% ToF/Thermopile Nullified, "
-                  f"{results['nullified_sequence_count']}/{results['total_holdout_sequences']} seqs): "
-                  f"{results['hidden_test_competition_score']:.4f} "
-                  f"(Binary F1: {results['hidden_test_binary_f1']:.4f}, "
-                  f"Gesture Macro F1: {results['hidden_test_gesture_f1']:.4f})")
         print(classification_report(y_true, y_pred_s, zero_division=0))
 
     return results
 
 
-def make_competition_scorer(
-    target_col: str = "bfrb",
-    simulate_hidden_test: bool = False,
-    null_fraction: float = 0.5,
-    random_state: int = 42,
-):
+def make_competition_scorer(target_col: str = "bfrb"):
     """Build an sklearn scorer callable ``(estimator, X, y) -> float``."""
     def _scorer(estimator, X, y, sample_weight=None) -> float:
         est = estimator.named_steps["estimator"] if hasattr(estimator, "named_steps") and "estimator" in estimator.named_steps else estimator
         if getattr(est, "fit_failed_", False):
             return float(getattr(est, "invalid_candidate_score", -1.0))
         try:
-            X_eval = (
-                simulate_hidden_test_nullification(X, null_fraction=null_fraction, random_state=random_state)
-                if simulate_hidden_test else X
-            )
-            preds = estimator.predict(X_eval)
+            preds = estimator.predict(X)
             seq_y = _sequence_level_truth(y, target_col, seq_index=preds.index if isinstance(preds, pd.Series) else None)
             y_true = seq_y[target_col].astype(str)
             y_bin = seq_y["is_target"].astype(int) if "is_target" in seq_y.columns else None
@@ -4395,15 +4275,15 @@ def inactive_parameters_for_candidate(params: Mapping[str, Any]) -> set:
     prefix = "estimator__" if any(k.startswith("estimator__") for k in params) else ""
     inactive: set = set()
 
-    # 1. NOOP inactive tuning parameters
-    noop_kwargs = {
-        k[len("extractor__noop__"):]: v
+    # 1. Signal descriptor inactive tuning parameters
+    descriptor_kwargs = {
+        k[len("extractor__signal_descriptors__"):]: v
         for k, v in p.items()
-        if k.startswith("extractor__noop__")
+        if k.startswith("extractor__signal_descriptors__")
     }
     try:
-        noop_opts = NoopOptions(**noop_kwargs)
-        for name in inactive_noop_parameters(noop_opts):
+        descriptor_opts = SignalDescriptorOptions(**descriptor_kwargs)
+        for name in inactive_descriptor_parameters(descriptor_opts):
             inactive.add(f"{prefix}extractor__{name}")
     except Exception:
         pass
@@ -4593,7 +4473,7 @@ def candidate_error(params: Mapping[str, Any], base_params: Optional[Mapping[str
             MultiBranchEnsemble()
             if is_ensemble else
             MultiBranchTSAIClassifier(
-                extractor=MultiModalSequenceExtractor(noop=NoopOptions()),
+                extractor=MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions()),
                 augmentor=TSAugmentor(),
             )
         )
@@ -4712,10 +4592,10 @@ def _evaluate_candidate_cv(
     t0 = time.time()
     scorer = scoring if callable(scoring) else candidate_score
     for train_idx, val_idx in cv.split(X, y, groups):
-        X_tr = X.iloc[train_idx]
-        X_va = X.iloc[val_idx]
-        y_tr = y.iloc[train_idx] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
-        y_va = y.iloc[val_idx] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
+        X_tr = X.loc[X.index[train_idx]]
+        X_va = X.loc[X.index[val_idx]]
+        y_tr = y.loc[y.index[train_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
+        y_va = y.loc[y.index[val_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
         model = clone(estimator).set_params(**decoded)
         try:
             model.fit(X_tr, y_tr)
@@ -5065,14 +4945,14 @@ def split_validation_protocol(
     # If the dataset has both target and non-target domains, ensure both appear in train and test when possible
     if "is_target" in seq_df.columns and seq_df["is_target"].nunique() >= 2:
         for seed_offset in range(1, 20):
-            if (seq_df.iloc[tr_idx]["is_target"].nunique() >= 2
-                    and seq_df.iloc[te_idx]["is_target"].nunique() >= 2):
+            if (seq_df.loc[seq_df.index[tr_idx], "is_target"].nunique() >= 2
+                    and seq_df.loc[seq_df.index[te_idx], "is_target"].nunique() >= 2):
                 break
             alt = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=int(random_state) + seed_offset)
             tr_idx, te_idx = next(alt.split(seq_df, groups=seq_df[group_col]))
 
-    train_seqs = set(seq_df.iloc[tr_idx][SEQ_COL].astype(str))
-    test_seqs = set(seq_df.iloc[te_idx][SEQ_COL].astype(str))
+    train_seqs = set(seq_df.loc[seq_df.index[tr_idx], SEQ_COL].astype(str))
+    test_seqs = set(seq_df.loc[seq_df.index[te_idx], SEQ_COL].astype(str))
 
     X_train = df[df[SEQ_COL].astype(str).isin(train_seqs)].copy()
     X_test = df[df[SEQ_COL].astype(str).isin(test_seqs)].copy()
@@ -5108,8 +4988,6 @@ def run_validation_searches(
     experiment_name: str = "multibranch",
     search_mode: str = "bayes",
     timestamp: Optional[str] = None,
-    simulate_hidden_test: bool = False,
-    hidden_test_null_fraction: float = 0.5,
     quick_save: bool = True,
     save_ensemble_bundle: bool = True,
     save_oof: Any = "auto",
@@ -5186,10 +5064,6 @@ def run_validation_searches(
             y_pred = best_model.predict(X_test)
             eval_res = evaluate_holdout(
                 y_test, y_pred, target_col=target_col, verbose=True,
-                model=best_model, X_test=X_test,
-                simulate_hidden_test=simulate_hidden_test,
-                null_fraction=hidden_test_null_fraction,
-                random_state=random_state,
             )
             if save_ensemble_bundle and hasattr(best_model, "predict_proba"):
                 ho_seq_ids = pd.Index(X_test[SEQ_COL].astype(str).unique(), name=SEQ_COL)
@@ -5219,8 +5093,8 @@ def run_validation_searches(
                     splits = list(cv_object.split(X_train, y_train, groups=groups))
                     if len(splits) >= 2:
                         for tr_i, va_i in splits:
-                            X_tr_f, X_va_f = X_train.iloc[tr_i], X_train.iloc[va_i]
-                            y_tr_f = y_train.iloc[tr_i]
+                            X_tr_f, X_va_f = X_train.loc[X_train.index[tr_i]], X_train.loc[X_train.index[va_i]]
+                            y_tr_f = y_train.loc[y_train.index[tr_i]]
                             f_est = clone(best_est)
                             f_est.fit(X_tr_f, y_tr_f)
                             if not getattr(f_est, "fit_failed_", False):
@@ -5273,7 +5147,6 @@ def run_validation_searches(
         cv_df["search_mode"] = search_mode
         cv_df["best_cv_score"] = best_score
         cv_df["holdout_competition_score"] = eval_res.get("competition_score", np.nan)
-        cv_df["holdout_hidden_test_score"] = eval_res.get("hidden_test_competition_score", np.nan)
         all_experiment_rows.append(cv_df)
 
         summary_row = {
@@ -5286,9 +5159,6 @@ def run_validation_searches(
             "holdout_binary_f1": eval_res.get("binary_f1", np.nan),
             "holdout_gesture_f1": eval_res.get("gesture_f1", np.nan),
             "holdout_macro_f1": eval_res.get("macro_f1", np.nan),
-            "holdout_hidden_test_competition_score": eval_res.get("hidden_test_competition_score", np.nan),
-            "holdout_hidden_test_binary_f1": eval_res.get("hidden_test_binary_f1", np.nan),
-            "holdout_hidden_test_gesture_f1": eval_res.get("hidden_test_gesture_f1", np.nan),
         }
         protocol_results.append(summary_row)
         run_entry = {
@@ -5450,7 +5320,7 @@ def compute_permutation_importance(
     *,
     repeats: int = 5,
     random_state: int = 42,
-    include_noop_individual: bool = True,
+    include_descriptor_individual: bool = True,
     require_internal_validation: bool = True,
     output_dir: Optional[Any] = None,
     prefix: str = "permutation_importance",
@@ -5459,7 +5329,7 @@ def compute_permutation_importance(
 
     Extracts chunks once, verifies partition hygiene (rejects training or holdout sequences
     when ``require_internal_validation=True``), permutes modality groups and individual
-    NOOP/static features across sequences with matching window layouts, and always restores
+    signal-descriptor/static features across sequences with matching window layouts, and always restores
     chunk arrays in a ``finally`` block.
     """
     if not isinstance(repeats, (int, np.integer)) or int(repeats) < 1:
@@ -5528,16 +5398,16 @@ def compute_permutation_importance(
         rot_ch = [i for i, n in enumerate(imu_names) if n.startswith(("rot_", "rot6d_", "ang_", "angular_", "euler_"))]
         oss_prefixes = ("tsfel__", "tsfresh__", "catch22__", "tsflex__", "seglearn__", "sktime__")
         domain_prefixes = ("orientation__", "vib__", "tof_spatial__", "tof_temp__", "thm_dyn__", "xmodal__", "evcomp__", "mscale__", "seq__")
-        noop_name_set = set(chunks.get("noop_feature_names", []))
+        descriptor_name_set = set(chunks.get("descriptor_feature_names", []))
         imu_st = [
             i for i, n in enumerate(st_names)
-            if (n in noop_name_set or any(tok in n for tok in ("acc_mag", "lin_mag", "ang_speed", "noop_", "orientation__", "vib__", "evcomp__", "mscale__")))
+            if (n in descriptor_name_set or any(tok in n for tok in ("acc_mag", "lin_mag", "ang_speed", "dyn_", "walch_", "baevsky_", "acf_", "psd_", "qual_", "orientation__", "vib__", "evcomp__", "mscale__")))
         ]
         thm_st = [i for i, n in enumerate(st_names) if "thm" in n]
         tof_st = [i for i, n in enumerate(st_names) if "tof" in n]
         gen_st = [i for i, n in enumerate(st_names) if n.startswith(oss_prefixes)]
         dom_st = [i for i, n in enumerate(st_names) if n.startswith(domain_prefixes)]
-        noop_st = [i for i, n in enumerate(st_names) if n in noop_name_set or n.startswith("noop_")]
+        descriptor_st = [i for i, n in enumerate(st_names) if n in descriptor_name_set]
 
         specs.append(("group", "motion_coherent", {"branches": {"imu": list(range(len(imu_names)))}, "static": imu_st}))
         if acc_ch:
@@ -5552,11 +5422,11 @@ def compute_permutation_importance(
             specs.append(("group", "static_open_source", {"branches": {}, "static": gen_st}))
         if dom_st:
             specs.append(("group", "domain_families", {"branches": {}, "static": dom_st}))
-        if noop_st:
-            specs.append(("group", "noop_all", {"branches": {}, "static": noop_st}))
+        if descriptor_st:
+            specs.append(("group", "signal_descriptors_all", {"branches": {}, "static": descriptor_st}))
 
-        if include_noop_individual:
-            for feat_name in chunks.get("noop_feature_names", []):
+        if include_descriptor_individual:
+            for feat_name in chunks.get("descriptor_feature_names", []):
                 if feat_name.endswith("_supported"):
                     continue
                 cols = [st_names.index(feat_name)] if feat_name in st_names else []
@@ -5564,18 +5434,18 @@ def compute_permutation_importance(
                 if sup_name in st_names:
                     cols.append(st_names.index(sup_name))
                 if cols:
-                    specs.append(("noop_feature", feat_name, {"branches": {}, "static": cols}))
+                    specs.append(("signal_descriptor", feat_name, {"branches": {}, "static": cols}))
     else:
         # Legacy fixture compatibility
         f_names = list(chunks.get("feature_names", []))
-        noop_names = list(chunks.get("noop_feature_names", []))
+        descriptor_names = list(chunks.get("descriptor_feature_names", []))
         acc_idx = [i for i, n in enumerate(f_names) if not n.startswith("tof")]
         tof_idx = [i for i, n in enumerate(f_names) if n.startswith("tof")]
-        specs.append(("group", "motion_coherent", {"X": acc_idx, "noop": list(range(len(noop_names)))}))
-        specs.append(("group", "tof", {"X": tof_idx, "noop": []}))
-        if include_noop_individual:
-            for j, name in enumerate(noop_names):
-                specs.append(("noop_feature", name, {"X": [], "noop": [j]}))
+        specs.append(("group", "motion_coherent", {"X": acc_idx, "signal_descriptors": list(range(len(descriptor_names)))}))
+        specs.append(("group", "tof", {"X": tof_idx, "signal_descriptors": []}))
+        if include_descriptor_individual:
+            for j, name in enumerate(descriptor_names):
+                specs.append(("signal_descriptor", name, {"X": [], "signal_descriptors": [j]}))
 
     # Snapshot originals so they are always restored
     if "branches" in chunks:
@@ -5583,7 +5453,7 @@ def compute_permutation_importance(
         orig_static = chunks["static"].copy()
     else:
         orig_X = chunks["X"].copy()
-        orig_noop = chunks["noop_features"].copy()
+        orig_descriptors = chunks["descriptor_features"].copy() if "descriptor_features" in chunks else chunks["noop_features"].copy()
 
     records: List[Dict[str, Any]] = []
     try:
@@ -5603,9 +5473,10 @@ def compute_permutation_importance(
                     if target_spec["X"]:
                         x_idx = target_spec["X"]
                         chunks["X"][:, :, x_idx] = orig_X[donor][:, :, x_idx]
-                    if target_spec["noop"]:
-                        n_idx = target_spec["noop"]
-                        chunks["noop_features"][:, n_idx] = orig_noop[donor][:, n_idx]
+                    if target_spec["signal_descriptors"]:
+                        n_idx = target_spec["signal_descriptors"]
+                        target_arr = chunks["descriptor_features"] if "descriptor_features" in chunks else chunks["noop_features"]
+                        target_arr[:, n_idx] = orig_descriptors[donor][:, n_idx]
 
                 perm_macro, _ = score_current_chunks()
                 perm_scores.append(perm_macro)
@@ -5619,7 +5490,8 @@ def compute_permutation_importance(
                         chunks["static"][:] = orig_static
                 else:
                     chunks["X"][:] = orig_X
-                    chunks["noop_features"][:] = orig_noop
+                    target_arr = chunks["descriptor_features"] if "descriptor_features" in chunks else chunks["noop_features"]
+                    target_arr[:] = orig_descriptors
 
             records.append({
                 "kind": kind,

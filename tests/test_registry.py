@@ -33,7 +33,7 @@ from utils import (
     MultiBranchGASearchCV,
     MultiBranchTSAIClassifier,
     MultiModalSequenceExtractor,
-    NoopOptions,
+    SignalDescriptorOptions,
     TSAugmentor,
     make_synthetic_cmi_df,
 )
@@ -106,7 +106,7 @@ class RegistryAndManifestTests(unittest.TestCase):
             window_seconds=0.5,
             static_backend="catch22",
             static_channels="acc_mag",
-            noop=NoopOptions(motion_stats="basic"),
+            signal_descriptors=SignalDescriptorOptions(motion_stats="basic"),
             orientation_features=True,
             thermal_features=True,
         )

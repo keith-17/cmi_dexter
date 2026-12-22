@@ -3337,7 +3337,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{std}(\|\mathbf{a}\|_2)", "m/s^2", ("acc_x", "acc_y", "acc_z"),
         ">= min_samples observed 3-axis rows",
         "Dynamic AC component RMS of raw 3-axis acceleration magnitude (ImuFeatureExtractor concept)",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor)",
+        "Dynamic IMU kinematics (tri-axial RMS / jerk)",
     ),
     DescriptorCatalogEntry(
         "acc_x_rms", "dyn_acc_x_rms", "noop_acc_x_rms",
@@ -3345,7 +3345,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\sqrt{\frac{1}{N}\sum a_x^2}", "m/s^2", ("acc_x",),
         ">= min_samples observed rows",
         "Per-axis total RMS acceleration (retains DC/posture projection)",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor)",
+        "Dynamic IMU kinematics (tri-axial RMS / jerk)",
     ),
     DescriptorCatalogEntry(
         "acc_y_rms", "dyn_acc_y_rms", "noop_acc_y_rms",
@@ -3353,7 +3353,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\sqrt{\frac{1}{N}\sum a_y^2}", "m/s^2", ("acc_y",),
         ">= min_samples observed rows",
         "Per-axis total RMS acceleration (retains DC/posture projection)",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor)",
+        "Dynamic IMU kinematics (tri-axial RMS / jerk)",
     ),
     DescriptorCatalogEntry(
         "acc_z_rms", "dyn_acc_z_rms", "noop_acc_z_rms",
@@ -3361,7 +3361,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\sqrt{\frac{1}{N}\sum a_z^2}", "m/s^2", ("acc_z",),
         ">= min_samples observed rows",
         "Per-axis total RMS acceleration (retains DC/posture projection)",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor)",
+        "Dynamic IMU kinematics (tri-axial RMS / jerk)",
     ),
     DescriptorCatalogEntry(
         "jerk_rms", "dyn_acc_jerk_rms", "noop_jerk_rms",
@@ -3369,7 +3369,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\sqrt{\frac{1}{M}\sum \|\Delta \mathbf{a} / \Delta t\|_2^2}", "m/s^3", ("acc_x", "acc_y", "acc_z", "dt"),
         ">= min_samples - 1 contiguous pairs",
         "3D vector jerk RMS over consecutive observed samples",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor)",
+        "Dynamic IMU kinematics (tri-axial RMS / jerk)",
     ),
     DescriptorCatalogEntry(
         "rotation_mean_rad_s", "dyn_angular_speed_mean_rad_s", "noop_rotation_mean_rad_s",
@@ -3393,7 +3393,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\frac{180}{\pi}\frac{1}{M}\sum \|\boldsymbol{\omega}\|_2", "deg/s", ("rot_w", "rot_x", "rot_y", "rot_z"),
         ">= min_samples valid consecutive quaternion pairs",
         "Mean rotational speed in deg/s",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor)",
+        "Dynamic IMU kinematics (tri-axial RMS / jerk)",
     ),
     DescriptorCatalogEntry(
         "posture_var", "dyn_posture_covariance_trace", "noop_posture_var",
@@ -3401,7 +3401,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{tr}(\mathrm{Cov}(\mathbf{a})) = \sum_{c\in\{x,y,z\}}\mathrm{Var}(a_c)", "(m/s^2)^2", ("acc_x", "acc_y", "acc_z"),
         ">= min_samples observed rows",
         "Total 3D acceleration covariance trace (orientation/posture spread)",
-        "Internal port (cr7_kimmitch WakeMotionRefinement)",
+        "Posture covariance trace (3-axis variance)",
     ),
     DescriptorCatalogEntry(
         "motion_intensity_mean", "dyn_vector_delta_mean", "noop_motion_intensity_mean",
@@ -3409,7 +3409,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\frac{1}{M}\sum \|\Delta \mathbf{a}\|_2", "m/s^2", ("acc_x", "acc_y", "acc_z"),
         ">= max(2, min_samples - 1) contiguous pairs",
         "Mean 3D step-delta magnitude",
-        "Internal port (cr7_kimmitch WorkoutDetector)",
+        "First-difference kinematic delta statistics",
     ),
     DescriptorCatalogEntry(
         "motion_variance", "dyn_vector_delta_variance", "noop_motion_variance",
@@ -3417,7 +3417,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{Var}(\|\Delta \mathbf{a}\|_2)", "(m/s^2)^2", ("acc_x", "acc_y", "acc_z"),
         ">= max(2, min_samples - 1) contiguous pairs",
         "Variance of 3D step-delta magnitude",
-        "Internal port (cr7_kimmitch WorkoutDetector)",
+        "First-difference kinematic delta statistics",
     ),
     DescriptorCatalogEntry(
         "motion_cv", "dyn_vector_delta_cv", "noop_motion_cv",
@@ -3425,7 +3425,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{std}(\|\Delta \mathbf{a}\|_2) / \mathrm{mean}(\|\Delta \mathbf{a}\|_2)", "dimensionless", ("acc_x", "acc_y", "acc_z"),
         ">= max(2, min_samples - 1) contiguous pairs",
         "Burstiness coefficient of variation of 3D step-delta magnitude",
-        "Internal port (cr7_kimmitch WorkoutTypeClassifier)",
+        "Coefficient of variation of kinematic step deltas",
     ),
     DescriptorCatalogEntry(
         "jerk_floor", "dyn_quiescent_jerk_floor", "noop_jerk_floor",
@@ -3433,7 +3433,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{median}(\|\mathbf{j}\|_2)", "m/s^3", ("acc_x", "acc_y", "acc_z", "dt"),
         ">= max(2, min_samples - 1) contiguous pairs",
         "Self-calibrated quiescent median jerk floor",
-        "Internal port (cr7_kimmitch SleepStagerV2)",
+        "Quiescent jerk floor and activity gating",
     ),
     DescriptorCatalogEntry(
         "move_fraction", "dyn_jerk_active_fraction", "noop_move_fraction",
@@ -3441,7 +3441,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{mean}(\|\mathbf{j}\|_2 > 2 \cdot j_{\mathrm{floor}})", "fraction [0, 1]", ("acc_x", "acc_y", "acc_z", "dt"),
         ">= max(2, min_samples - 1) contiguous pairs",
         "Duty cycle of samples exceeding 2x quiescent jerk floor",
-        "Internal port (cr7_kimmitch SleepStagerV2)",
+        "Quiescent jerk floor and activity gating",
     ),
     DescriptorCatalogEntry(
         "still_fraction", "dyn_jerk_still_fraction", "noop_still_fraction",
@@ -3449,7 +3449,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{mean}(\|\mathbf{j}\|_2 \le 1.25 \cdot j_{\mathrm{floor}})", "fraction [0, 1]", ("acc_x", "acc_y", "acc_z", "dt"),
         ">= max(2, min_samples - 1) contiguous pairs",
         "Duty cycle of quiescent samples within 1.25x jerk floor",
-        "Internal port (cr7_kimmitch SleepStagerV2)",
+        "Quiescent jerk floor and activity gating",
     ),
     DescriptorCatalogEntry(
         "jerk_gate_ratio", "dyn_jerk_peak_to_floor_ratio", "noop_jerk_gate_ratio",
@@ -3457,7 +3457,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\max(\|\mathbf{j}\|_2) / \max(j_{\mathrm{floor}}, 10^{-4})", "dimensionless", ("acc_x", "acc_y", "acc_z", "dt"),
         ">= max(2, min_samples - 1) contiguous pairs",
         "Scale-free transient spike ratio relative to quiescent jerk floor",
-        "Internal port (cr7_kimmitch SleepStagerV2)",
+        "Quiescent jerk floor and activity gating",
     ),
     DescriptorCatalogEntry(
         "acc_gyro_corr", "dyn_acc_gyro_envelope_corr", "noop_acc_gyro_corr",
@@ -3465,7 +3465,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{corr}(|\|\mathbf{a}\|_2 - \mu_a|, \|\boldsymbol{\omega}\|_2)", "[-1, 1]", ("acc_*", "rot_*"),
         ">= min_samples jointly observed rows",
         "Cross-modal Pearson correlation between acceleration AC envelope and angular speed",
-        "Internal port (cr7_kimmitch Whoop5RawImu)",
+        "Cross-modal acceleration-gyroscope envelope correlation",
     ),
     DescriptorCatalogEntry(
         "gyro_to_acc_ratio", "dyn_gyro_to_acc_l2_rms_ratio", "noop_gyro_to_acc_ratio",
@@ -3473,7 +3473,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{RMS}(\|\boldsymbol{\omega}\|_2) / (\mathrm{RMS}(\|\mathbf{a}\|_2 - \mu_a) + 10^{-4})", "(rad/s)/(m/s^2)", ("acc_*", "rot_*"),
         ">= min_samples jointly observed rows",
         "Consistent L2-RMS rotational-to-translational energy ratio",
-        "Internal port (cr7_kimmitch Whoop5RawImu; L2-consistent normalization)",
+        "L2-normalized gyroscope-to-acceleration RMS ratio",
     ),
     DescriptorCatalogEntry(
         "dyn_amp", "dyn_local_baseline_amplitude", "noop_dyn_amp",
@@ -3540,7 +3540,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathbb{I}(|f_{\mathrm{mag}} / f_{\mathrm{axis}} - 2| \le 2\epsilon)", "{0, 1}", ("selected_3axis_signal",),
         ">= min_samples contiguous run on 3-axis signal",
         "Flags transverse-sinusoid frequency-doubling ambiguity on scalar magnitude",
-        "Internal port (cr7_kimmitch PpgHr / ImuFeatureExtractor)",
+        "Harmonic double-frequency autocorrelation check",
     ),
     DescriptorCatalogEntry(
         "cadence_hz", "acf_cadence_fundamental_hz", "noop_cadence_hz",
@@ -3548,7 +3548,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"f_s / \tau^* \text{ if } R(\tau^*) \ge \theta_{\min}", "Hz", ("selected_signal",),
         ">= max(8, min_samples) contiguous run",
         "Autocorrelation cadence frequency inside cadence_band",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor)",
+        "Dynamic IMU kinematics (tri-axial RMS / jerk)",
     ),
     DescriptorCatalogEntry(
         "cadence_sublag_hz", "acf_parabolic_sublag_fundamental_hz", "noop_cadence_sublag_hz",
@@ -3556,7 +3556,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"f_s / (\tau^* + \frac{y_0 - y_2}{2(y_0 - 2y_1 + y_2)})", "Hz", ("selected_signal",),
         ">= max(8, min_samples) contiguous run",
         "Fundamental-preferred sub-lag parabolic-interpolated ACF frequency",
-        "Internal port (cr7_kimmitch PpgHr)",
+        "Autocorrelation parabolic sublag interpolation",
     ),
     DescriptorCatalogEntry(
         "cadence_strength", "acf_cadence_strength", "noop_cadence_strength",
@@ -3564,7 +3564,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\mathrm{clip}(R(\tau^*), 0, 1)", "[0, 1]", ("selected_signal",),
         ">= max(8, min_samples) contiguous run",
         "Normalized autocorrelation strength at chosen fundamental lag",
-        "Internal port (cr7_kimmitch ImuFeatureExtractor / PpgHr)",
+        "Normalized autocorrelation peak strength",
     ),
     DescriptorCatalogEntry(
         "acf_sublag_concavity", "acf_parabolic_peak_concavity", "noop_acf_sublag_concavity",
@@ -3572,7 +3572,7 @@ DESCRIPTOR_CATALOG: Tuple[DescriptorCatalogEntry, ...] = (
         r"\max(0, 2y_1 - y_0 - y_2)", "dimensionless", ("selected_signal",),
         ">= max(8, min_samples) contiguous run",
         "Second-difference peak sharpness around the fundamental ACF peak",
-        "Internal port (cr7_kimmitch PpgHr)",
+        "Autocorrelation parabolic sublag interpolation",
     ),
     # --- Hann PSD Spectral ---
     DescriptorCatalogEntry(
@@ -3696,7 +3696,7 @@ LEGACY_TO_CANONICAL: Dict[str, str] = {e.legacy_name: e.canonical_name for e in 
 CANONICAL_TO_LEGACY: Dict[str, str] = {e.canonical_name: e.legacy_name for e in DESCRIPTOR_CATALOG}
 
 
-def format_descriptor_name(base_key: str, *, naming_mode: str = "legacy") -> str:
+def format_descriptor_name(base_key: str, *, naming_mode: str = "canonical") -> str:
     """Resolve feature column name under ``'legacy'`` (``noop_*``) or ``'canonical'`` scientific naming."""
     if naming_mode == "legacy":
         return f"noop_{base_key}"
@@ -3736,7 +3736,7 @@ HANN_SPECTRAL_ATOMS = (
     "entropy",
     "peakedness",
 )
-PERIODICITY_MODES = (None, "acf", "acf_harmonic_checked", "acf_cadence", "acf_kimmitch")
+PERIODICITY_MODES = (None, "acf", "acf_harmonic_checked", "acf_cadence", "acf_parabolic_fundamental")
 QUALITY_MODES = (None, "report", "features")
 DESCRIPTOR_SIGNALS = ("raw", "linear", "angular_speed")
 POWER_BRANCHES = ("imu", "thm", "tof")
@@ -3780,7 +3780,7 @@ def descriptor_subset_modes(
 
 
 MOTION_DESCRIPTOR_MODES = descriptor_subset_modes(
-    DYNAMIC_KINEMATIC_ATOMS, aliases=("basic", "kimmitch", "full"), max_combo_size=4
+    DYNAMIC_KINEMATIC_ATOMS, aliases=("basic", "kinematic_core", "full"), max_combo_size=4
 )
 SPECTRAL_DESCRIPTOR_MODES = descriptor_subset_modes(
     HANN_SPECTRAL_ATOMS, aliases=("all",), max_combo_size=5
@@ -3791,9 +3791,8 @@ class SignalDescriptorOptions(BaseEstimator):
     """Sklearn-compatible configuration for modular signal descriptors.
 
     Accepts ``None`` (off), explicit lists/tuples of atoms, canonical preset
-    aliases (``'basic'``, ``'kimmitch'``, ``'full'``, ``'all'``), or
-    pipe-delimited mode strings. Aliased as ``NoopOptions`` for backward
-    compatibility with existing notebooks and tests.
+    aliases (``'basic'``, ``'kinematic_core'``, ``'full'``, ``'all'``), or
+    pipe-delimited mode strings.
     """
 
     def __init__(
@@ -3838,10 +3837,10 @@ class SignalDescriptorOptions(BaseEstimator):
         motion = parse_pipe_modes(
             self.motion_stats,
             DYNAMIC_KINEMATIC_ATOMS,
-            name="noop__motion_stats",
+            name="signal_descriptors__motion_stats",
             aliases={
                 "basic": {"acc_ac_rms", "rotation_mean"},
-                "kimmitch": {
+                "kinematic_core": {
                     "acc_ac_rms",
                     "jerk_rms",
                     "gyro_energy",
@@ -3860,14 +3859,14 @@ class SignalDescriptorOptions(BaseEstimator):
         spectral = parse_pipe_modes(
             self.spectral_stats,
             HANN_SPECTRAL_ATOMS,
-            name="noop__spectral_stats",
+            name="signal_descriptors__spectral_stats",
             aliases={"all": set(HANN_SPECTRAL_ATOMS)},
             exc_type=InvalidParams,
         )
         if self.periodicity not in PERIODICITY_MODES:
-            raise InvalidParams(f"noop__periodicity must be one of {PERIODICITY_MODES}")
+            raise InvalidParams(f"signal_descriptors__periodicity must be one of {PERIODICITY_MODES}")
         if self.quality not in QUALITY_MODES:
-            raise InvalidParams(f"noop__quality must be one of {QUALITY_MODES}")
+            raise InvalidParams(f"signal_descriptors__quality must be one of {QUALITY_MODES}")
         return motion, spectral
 
     def branch_names(self):
@@ -3875,7 +3874,7 @@ class SignalDescriptorOptions(BaseEstimator):
             parse_pipe_modes(
                 self.power_branches,
                 POWER_BRANCHES,
-                name="noop__power_branches",
+                name="signal_descriptors__power_branches",
                 aliases={"all": set(POWER_BRANCHES)},
                 exc_type=InvalidParams,
             )
@@ -3891,35 +3890,35 @@ class SignalDescriptorOptions(BaseEstimator):
             return self
         signal_used = self.periodicity is not None or bool(spectral) or self.quality is not None
         if signal_used and self.signal not in DESCRIPTOR_SIGNALS:
-            raise InvalidParams("noop__signal must be raw, linear or angular_speed")
+            raise InvalidParams("signal_descriptors__signal must be raw, linear or angular_speed")
         if self.nyquist_policy not in {"clip", "error"}:
-            raise InvalidParams("noop__nyquist_policy must be 'clip' or 'error'")
+            raise InvalidParams("signal_descriptors__nyquist_policy must be 'clip' or 'error'")
         self.branch_names()
         inactive = inactive_descriptor_parameters(self)
         for name, minimum in (("min_samples", 4), ("max_gap_samples", 0)):
-            if f"noop__{name}" in inactive:
+            if f"signal_descriptors__{name}" in inactive:
                 continue
             value = getattr(self, name)
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)) or value < minimum:
-                raise InvalidParams(f"noop__{name} must be an integer >= {minimum}")
+                raise InvalidParams(f"signal_descriptors__{name} must be an integer >= {minimum}")
         if (self.periodicity is not None or spectral) and self.detrend not in {"constant", "linear"}:
-            raise InvalidParams("noop__detrend must be constant or linear")
+            raise InvalidParams("signal_descriptors__detrend must be constant or linear")
         if self.periodicity is not None or spectral:
             if not np.isfinite(self.min_cycles) or self.min_cycles <= 0:
-                raise InvalidParams("noop__min_cycles must be finite and positive")
+                raise InvalidParams("signal_descriptors__min_cycles must be finite and positive")
             self.frequency_ranges(sampling_rate)
         if self.periodicity == "acf_harmonic_checked":
             if not np.isfinite(self.acf_harmonic_tolerance) or not 0 <= self.acf_harmonic_tolerance <= 0.5:
-                raise InvalidParams("noop__acf_harmonic_tolerance must be in [0, 0.5]")
-        if self.periodicity in {"acf_cadence", "acf_kimmitch"}:
+                raise InvalidParams("signal_descriptors__acf_harmonic_tolerance must be in [0, 0.5]")
+        if self.periodicity in {"acf_cadence", "acf_parabolic_fundamental"}:
             lo, _ = self._bounds(self.cadence_band, None, "cadence_band")
             if lo <= 0:
-                raise InvalidParams("noop__cadence_band needs a strictly positive lower bound")
+                raise InvalidParams("signal_descriptors__cadence_band needs a strictly positive lower bound")
             if not 0 <= float(self.min_cadence_strength) <= 1:
-                raise InvalidParams("noop__min_cadence_strength must be in [0, 1]")
+                raise InvalidParams("signal_descriptors__min_cadence_strength must be in [0, 1]")
         if "peak_neighbourhood_fraction" in spectral:
             if not np.isfinite(self.spectral_neighbourhood_hz) or self.spectral_neighbourhood_hz <= 0:
-                raise InvalidParams("noop__spectral_neighbourhood_hz must be finite and positive")
+                raise InvalidParams("signal_descriptors__spectral_neighbourhood_hz must be finite and positive")
         return self
 
     def _bounds(self, value, fs, label="band"):
@@ -3950,16 +3949,12 @@ class SignalDescriptorOptions(BaseEstimator):
         return band, bands
 
 
-# Backward-compatible alias
-NoopOptions = SignalDescriptorOptions
-
-
 def options_from_settings(settings) -> SignalDescriptorOptions:
-    if isinstance(settings, SignalDescriptorOptions) or type(settings).__name__ in {"SignalDescriptorOptions", "NoopOptions"}:
+    if isinstance(settings, SignalDescriptorOptions) or type(settings).__name__ == "SignalDescriptorOptions":
         return settings
     if settings is None:
         return SignalDescriptorOptions()
-    raise InvalidParams("noop must be None or SignalDescriptorOptions / NoopOptions")
+    raise InvalidParams("signal_descriptors must be None or SignalDescriptorOptions")
 
 
 def inactive_descriptor_parameters(settings) -> set:
@@ -3975,7 +3970,7 @@ def inactive_descriptor_parameters(settings) -> set:
         active |= {"signal", "band", "min_cycles", "detrend", "nyquist_policy"}
     if options.periodicity == "acf_harmonic_checked":
         active.add("acf_harmonic_tolerance")
-    if options.periodicity in {"acf_cadence", "acf_kimmitch"}:
+    if options.periodicity in {"acf_cadence", "acf_parabolic_fundamental"}:
         active |= {"cadence_band", "min_cadence_strength"}
     if "peak_neighbourhood_fraction" in spectral:
         active.add("spectral_neighbourhood_hz")
@@ -3983,7 +3978,7 @@ def inactive_descriptor_parameters(settings) -> set:
         active.add("bands")
     if spectral or motion:
         active.add("power_branches")
-    return {f"noop__{name}" for name in _TUNING_PARAMETERS if name not in active}
+    return {f"signal_descriptors__{name}" for name in _TUNING_PARAMETERS if name not in active}
 
 
 def walch_dog_variability(
@@ -4546,7 +4541,7 @@ def _emit_pairs(
     target: Dict[str, float],
     pairs: Mapping[str, Tuple[float, bool]],
     *,
-    naming_mode: str = "legacy",
+    naming_mode: str = "canonical",
 ) -> None:
     """Write ``(value, supported)`` pairs into ``target`` under requested naming convention."""
     for base_key, (value, supported) in pairs.items():
@@ -4561,7 +4556,7 @@ def summarize_imu_window(
     fs: float,
     options: SignalDescriptorOptions,
     *,
-    naming_mode: str = "legacy",
+    naming_mode: str = "canonical",
 ) -> Tuple[Dict[str, float], Dict[str, Any]]:
     """Compute all enabled dynamic, periodicity, spectral, and quality descriptors for one IMU window."""
     window = src if isinstance(src, IMUWindow) else IMUWindow.from_mapping(src)
@@ -4637,7 +4632,7 @@ def summarize_imu_window(
         )
         period_pairs["cadence_hz"] = (hz, bool(supported and hz > 0))
         period_pairs["cadence_strength"] = (strength, supported)
-    elif options.periodicity == "acf_kimmitch":
+    elif options.periodicity == "acf_parabolic_fundamental":
         magnitude = np.linalg.norm(selected, axis=1) if len(selected) else np.empty(0)
         hz, sublag_hz, strength, concavity, supported = (
             acf_parabolic_fundamental(
@@ -4693,7 +4688,7 @@ def summarize_branch_window(
     options: SignalDescriptorOptions,
     prefix: str,
     *,
-    naming_mode: str = "legacy",
+    naming_mode: str = "canonical",
 ) -> Dict[str, float]:
     """Compute rate-adapted non-IMU (``thm`` / ``tof``) drift and spectral descriptors."""
     pairs = compute_branch_drift_descriptors(values, observed, fs, options, prefix)
@@ -6831,21 +6826,21 @@ class SignalDescriptorCell(WindowFeatureCell):
     """Honeycomb cell exposing modular kinematic, Walch DoG, Baevsky, ACF, Hann PSD, quality, and drift descriptors."""
 
     family_name = "signal_descriptors"
-    config_key = "noop"
+    config_key = "signal_descriptors"
     required_inputs = ("imu",)
     default_enabled = False
     library_used = "scipy.signal; scipy.ndimage; scipy.stats"
     reference_url = "https://docs.scipy.org/doc/scipy/reference/signal.html"
     units = "m/s^2; rad/s; Hz; dimensionless"
     scope = "window"
-    description = "Modular physiological & kinematic descriptors with canonical scientific names and legacy noop_* aliases."
+    description = "Modular physiological & kinematic descriptors with canonical mathematical naming."
 
-    def __init__(self, options: Optional[SignalDescriptorOptions] = None, naming_mode: str = "legacy"):
+    def __init__(self, options: Optional[SignalDescriptorOptions] = None, naming_mode: str = "canonical"):
         self.options = options
         self.naming_mode = naming_mode
 
     def compute(self, context: Mapping[str, Any], config: Mapping[str, Any]) -> Dict[str, np.ndarray]:
-        opts = self.options if self.options is not None else config.get("noop")
+        opts = self.options if self.options is not None else config.get("signal_descriptors")
         if opts is None or not isinstance(opts, SignalDescriptorOptions) or not opts.enabled():
             return {}
         naming = str(config.get("descriptor_naming", self.naming_mode))
@@ -9298,7 +9293,7 @@ def inactive_sequence_parameters(params, *, for_frame_output=None):
             inactive.add("stft_nperseg")
         if kind == "cwt" and configs and all(config.get("widths") is not None for config in configs):
             inactive |= {"cwt_n_scales", "cwt_min_scale"}
-    if "noop" in settings or any(key.startswith("noop__") for key in settings):
+    if "signal_descriptors" in settings or any(key.startswith("signal_descriptors__") for key in settings):
         inactive |= inactive_descriptor_parameters(settings)
     return inactive
 
@@ -9319,12 +9314,13 @@ def sequence_feature_families(params):
         configs = _spectral_configs(settings, kind)
         if configs is None or any(config.get("signal_columns") != [] for config in configs):
             families.add(kind)
-    noop = settings.get("noop")
-    noop_settings = noop.get_params() if hasattr(noop, "get_params") else dict(noop or {})
-    noop_settings.update({key[6:]: value for key, value in settings.items() if key.startswith("noop__")})
-    if (any(noop_settings.get(key) is not None for key in ("motion_stats", "periodicity", "spectral_stats"))
-            or noop_settings.get("quality") == "features"):
-        families.add("noop")
+    descriptors = settings.get("signal_descriptors")
+    descriptor_settings = descriptors.get_params() if hasattr(descriptors, "get_params") else dict(descriptors or {})
+    prefix = "signal_descriptors__"
+    descriptor_settings.update({key[len(prefix):]: value for key, value in settings.items() if key.startswith(prefix)})
+    if (any(descriptor_settings.get(key) is not None for key in ("motion_stats", "periodicity", "spectral_stats"))
+            or descriptor_settings.get("quality") == "features"):
+        families.add("signal_descriptors")
     return families
 
 # ===========================================================================
