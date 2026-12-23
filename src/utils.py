@@ -8,7 +8,7 @@ augmentation adapter, and evolutionary descriptors directly from ``base_utils``:
   - ``TSAugmentor(BaseAugmentor)``                          (child of ``HoneycombBase``)
   - ``MultiBranchTSAIClassifier(BaseSequenceClassifier)``   (PyTorch multi-branch neural child)
   - ``MultiBranchGASearchCV(BaseGASearchCV)``               (aliased as ``GASearchCV``)
-  - ``HierarchicalBayesSearchCV(BaseSearchCV)``             (Bayesian search child)
+  - ``MultiBranchSearchCV(BaseSearchCV)``                   (GPU-aware grid/Bayesian search)
 """
 from __future__ import annotations
 
@@ -3102,7 +3102,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         invalid_candidate_policy: str = "penalize",
         invalid_candidate_score: float = -1.0,
         candidate_failure_log: Optional[str] = None,
-        max_candidate_seconds: Optional[float] = None,
         verbose: int = 0,
         random_state: int = 42,
         device: str = "auto",
@@ -3434,11 +3433,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         t_start = time.monotonic()
         budget = float(self.max_candidate_seconds) if self.max_candidate_seconds is not None else None
 
-<<<<<<< HEAD
-        def _check_budget(stage: str):
-            if budget is not None and (time.monotonic() - t_start) > budget:
-                raise TimeoutError(f"Candidate exceeded max_candidate_seconds={budget:.1f}s during {stage}")
-=======
         self.timed_out_ = False
         def _budget_exceeded() -> bool:
             return budget is not None and (time.monotonic() - t_start) > budget
@@ -3448,7 +3442,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             # best epoch reached instead of error_score=-1.
             if _budget_exceeded():
                 self.timed_out_ = True
->>>>>>> 85e15c6843a7b8c979487ff2e57d89de53743b81
 
         seed = int(self.random_state or 42)
         rng = np.random.default_rng(seed)
@@ -3466,7 +3459,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         if n_classes < 2:
             raise InvalidParams("Training partition must contain at least 2 distinct target classes")
 
-<<<<<<< HEAD
         # Optional composite target (gesture x orientation) marginalized back to primary classes at inference
         self._composite_to_primary_ = None
         train_le = self.le_
@@ -3490,9 +3482,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     self._composite_to_primary_ = np.asarray(prim_idx, dtype=np.int64)
         n_train_classes = len(train_le.classes_)
 
-=======
         _t_extract = time.monotonic()  # point 22
->>>>>>> 85e15c6843a7b8c979487ff2e57d89de53743b81
         raw_fit = self.extractor_.raw_chunks(X_fit)
         _check_budget("raw_chunks")
         feat_fit = self.extractor_.featurize(raw_fit)
@@ -3654,9 +3644,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         win_phase_target = np.clip(win_starts_arr / seq_durs_arr, 0.0, 1.0)
 
         for epoch in range(1, total_epochs + 1):
-<<<<<<< HEAD
-            _check_budget(f"epoch_{epoch}")
-=======
             if epoch > 1 and budget is not None and (
                     _budget_exceeded()
                     or (time.monotonic() - t_start) + 1.1 * getattr(self, "_last_epoch_seconds_", 0.0) > budget):
@@ -3668,7 +3655,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                           f"scoring best epoch {self.best_epoch_} (point 1)", flush=True)
                 break
             _t_epoch = time.monotonic(); _t_epoch_pc = time.perf_counter()
->>>>>>> 85e15c6843a7b8c979487ff2e57d89de53743b81
             self.model_.train()
             if phase_head is not None:
                 phase_head.train()
@@ -3696,7 +3682,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                        torch.as_tensor(y_train_win[idx], dtype=torch.long, device=self.device_))
 
                 optimizer.zero_grad(set_to_none=True)
-<<<<<<< HEAD
                 lam = 1.0
                 b_y2 = b_y
                 if mixup_mode in {"standard", "phase_matched"} and len(idx) >= 2 and mixup_alpha > 0:
@@ -3715,23 +3700,27 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     b_static = lam * b_static + (1.0 - lam) * b_static[perm]
                     b_y2 = b_y[perm]
 
-                if phase_head is not None:
-                    _, fused = self.model_.encode_with_branches(b_branches, b_masks, b_present, b_static)
-                    logits = self.model_.classifier(fused)
-                    p_pred = phase_head(fused).squeeze(-1)
-                    p_tgt = torch.as_tensor(win_phase_target[idx], dtype=torch.float32, device=self.device_)
-                    phase_loss = nn.functional.binary_cross_entropy_with_logits(p_pred, p_tgt)
-                else:
-                    logits = self.model_(b_branches, b_masks, b_present, b_static)
-                    phase_loss = None
+                with _autocast(self.device_):
+                    if phase_head is not None:
+                        _, fused = self.model_.encode_with_branches(b_branches, b_masks, b_present, b_static)
+                        logits = self.model_.classifier(fused)
+                        p_pred = phase_head(fused).squeeze(-1)
+                        p_tgt = torch.as_tensor(win_phase_target[idx], dtype=torch.float32, device=self.device_)
+                        phase_loss = nn.functional.binary_cross_entropy_with_logits(p_pred, p_tgt)
+                    else:
+                        logits = self.model_(b_branches, b_masks, b_present, b_static)
+                        phase_loss = None
+                logits = logits.float()
 
                 loss = lam * criterion(logits, b_y) + (1.0 - lam) * criterion(logits, b_y2) if lam < 1.0 else criterion(logits, b_y)
                 if phase_loss is not None:
-                    loss = loss + 0.1 * phase_loss
-                loss.backward()
+                    loss = loss + 0.1 * phase_loss.float()
+                scaler.scale(loss).backward()
                 if self.gradient_clip_norm is not None and float(self.gradient_clip_norm) > 0:
+                    scaler.unscale_(optimizer)
                     nn.utils.clip_grad_norm_(opt_params, float(self.gradient_clip_norm))
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 if ema_state is not None:
                     with torch.no_grad():
                         for k, v in self.model_.state_dict().items():
@@ -3739,18 +3728,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                                 ema_state[k].mul_(0.995).add_(v.detach(), alpha=0.005)
                             else:
                                 ema_state[k].copy_(v.detach())
-=======
-                with _autocast(self.device_):  # point 2: FP16 forward
-                    logits = self.model_(b_branches, b_masks, b_present, b_static)
-                logits = logits.float()  # point 2: loss in FP32
-                loss = criterion(logits, b_y)
-                scaler.scale(loss).backward()
-                if self.gradient_clip_norm is not None and float(self.gradient_clip_norm) > 0:
-                    scaler.unscale_(optimizer)
-                    nn.utils.clip_grad_norm_(self.model_.parameters(), float(self.gradient_clip_norm))
-                scaler.step(optimizer)
-                scaler.update()
->>>>>>> 85e15c6843a7b8c979487ff2e57d89de53743b81
                 if sched_type == "onecycle" and scheduler is not None:
                     scheduler.step()
 
@@ -5505,6 +5482,58 @@ def _finalize_search_results(
     return search
 
 
+def _gpu_parallel_plan(n_jobs: int, gpu_count: int, n_splits: int) -> Tuple[int, bool, bool]:
+    requested_workers = int(gpu_count) if int(n_jobs or 1) == -1 else int(n_jobs or 1)
+    gpu_workers = min(requested_workers, int(gpu_count)) if gpu_count >= 1 else 1
+    gpu_workers = max(1, gpu_workers)
+    return (
+        gpu_workers,
+        gpu_workers > 1 and n_splits > 1,
+        gpu_workers > 1 and n_splits == 1,
+    )
+
+
+def _evaluate_cv_fold(
+    estimator: Any,
+    params: Mapping[str, Any],
+    X: pd.DataFrame,
+    y: Any,
+    split: Tuple[np.ndarray, np.ndarray],
+    scorer: Any,
+    error_score: float,
+    device: Optional[str],
+) -> float:
+    train_idx, val_idx = split
+    try:
+        if device and torch.cuda.is_available():
+            torch.cuda.set_device(device)
+            torch.backends.cudnn.benchmark = True
+        X_tr = X.loc[X.index[train_idx]]
+        X_va = X.loc[X.index[val_idx]]
+        y_tr = y.loc[y.index[train_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
+        y_va = y.loc[y.index[val_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
+        model = clone(estimator).set_params(**params)
+        if device:
+            try:
+                model.set_params(estimator__device=device)
+            except Exception:
+                try:
+                    model.set_params(device=device)
+                except Exception:
+                    pass
+        model.fit(X_tr, y_tr)
+        score = float(scorer(model, X_va, y_va))
+        if score < 0 and "Timeout" in str(getattr(model, "fit_error_", "")):
+            return 0.0
+        return score
+    except TimeoutError as exc:
+        warnings.warn(f"Fold timed out, penalised valid score 0.0: {exc}", RuntimeWarning)
+        return 0.0
+    except Exception as exc:
+        warnings.warn(f"Fold evaluation failed: {exc}", RuntimeWarning)
+        return float(error_score)
+
+
 def _evaluate_candidate_cv(
     estimator: Any,
     params: Mapping[str, Any],
@@ -5515,44 +5544,96 @@ def _evaluate_candidate_cv(
     scoring: Any,
     error_score: float = -1.0,
     device_override: Optional[str] = None,
+    fold_splits: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None,
+    fold_devices: Optional[Sequence[str]] = None,
 ) -> Tuple[List[float], float]:
     decoded = _decode_skopt_params(params)
+    splits = list(fold_splits) if fold_splits is not None else list(cv.split(X, y, groups))
     err = candidate_error(decoded, base_params=estimator.get_params(deep=True))
     if err is not None:
         warnings.warn(f"Candidate skipped before CV ({err})", RuntimeWarning)
-        splits = list(cv.split(X, y, groups))
         return [float(error_score)] * len(splits), 0.0
 
-    fold_scores: List[float] = []
     t0 = time.time()
     scorer = scoring if callable(scoring) else candidate_score
-    for train_idx, val_idx in cv.split(X, y, groups):
-        X_tr = X.loc[X.index[train_idx]]
-        X_va = X.loc[X.index[val_idx]]
-        y_tr = y.loc[y.index[train_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
-        y_va = y.loc[y.index[val_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
-        model = clone(estimator).set_params(**decoded)
-        if device_override:  # point 6: pin worker to its GPU
-            try:
-                model.set_params(estimator__device=device_override)
-            except Exception:
-                try:
-                    model.set_params(device=device_override)
-                except Exception:
-                    pass
-        try:
-            model.fit(X_tr, y_tr)
-            sc = float(scorer(model, X_va, y_va))
-            if sc < 0 and "Timeout" in str(getattr(model, "fit_error_", "")):
-                sc = 0.0  # point 1: timeout = penalised valid score, never -1
-        except TimeoutError as exc:
-            warnings.warn(f"Fold timed out, penalised valid score 0.0: {exc}", RuntimeWarning)
-            sc = 0.0
-        except Exception as exc:
-            warnings.warn(f"Fold evaluation failed: {exc}", RuntimeWarning)
-            sc = float(error_score)
-        fold_scores.append(sc)
+
+    if fold_devices and len(splits) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(len(fold_devices), len(splits))) as executor:
+            futures = [
+                executor.submit(
+                    _evaluate_cv_fold, estimator, decoded, X, y, split, scorer,
+                    error_score, fold_devices[i % len(fold_devices)],
+                )
+                for i, split in enumerate(splits)
+            ]
+            fold_scores = [future.result() for future in futures]
+    else:
+        fold_scores = [
+            _evaluate_cv_fold(estimator, decoded, X, y, split, scorer, error_score, device_override)
+            for split in splits
+        ]
     return fold_scores, time.time() - t0
+
+
+def _evaluate_grid_candidate(task: Tuple[Any, ...]) -> Tuple[List[float], float]:
+    (
+        estimator, params, X, y, groups, cv, scoring, error_score,
+        fold_splits, fold_devices, device_override,
+    ) = task
+    return _evaluate_candidate_cv(
+        estimator, params, X, y, groups, cv, scoring,
+        error_score=error_score,
+        device_override=device_override,
+        fold_splits=fold_splits,
+        fold_devices=fold_devices,
+    )
+
+
+def _evaluate_bayes_candidate_thread(task: Tuple[Any, ...]) -> Tuple[List[float], float]:
+    estimator, decoded, device, X, y, groups, cv, scoring, error_score, fold_splits = task
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.set_device(device)
+            torch.backends.cudnn.benchmark = True
+        return _evaluate_candidate_cv(
+            estimator, decoded, X, y, groups, cv, scoring,
+            error_score=error_score,
+            device_override=device,
+            fold_splits=fold_splits,
+        )
+    except Exception as exc:
+        warnings.warn(f"Parallel candidate failed ({exc}); penalised valid score", RuntimeWarning)
+        return [0.0] * len(fold_splits), 0.0
+
+
+def _save_bayes_search_checkpoint(
+    path: Optional[str],
+    keys: Sequence[str],
+    x_obs: Sequence[Sequence[Any]],
+    y_obs: Sequence[float],
+    all_params: Sequence[Mapping[str, Any]],
+    all_fold_scores: Sequence[Sequence[float]],
+    all_times: Sequence[float],
+    n_iter: int,
+    random_state: int,
+) -> None:
+    if not path:
+        return
+    try:
+        _write_bayes_checkpoint(path, {
+            "keys": list(keys), "x_obs": list(x_obs), "y_obs": list(y_obs),
+            "params": list(all_params), "fold_scores": list(all_fold_scores),
+            "times": list(all_times), "n_iter": n_iter,
+            "best_score": max((-v for v in y_obs), default=None),
+            "random_state": random_state,
+            "cache_version": CACHE_VERSION,
+            "space_keys": list(keys),
+            "saved_at": time.time(),
+        })
+    except Exception as exc:
+        warnings.warn(f"Bayes checkpoint write failed: {exc}", RuntimeWarning)
 
 
 class MultiBranchGASearchCV(BaseGASearchCV):
@@ -5690,22 +5771,22 @@ GASearchCV = MultiBranchGASearchCV
 HierarchicalGASearchCV = MultiBranchGASearchCV
 
 
-# Point 6 parallel design lives inside HierarchicalBayesSearchCV.fit (threads).
+# Point 6 GPU-pinned scheduling is shared by grid and Bayesian search modes.
 
 
-class HierarchicalBayesSearchCV(BaseSearchCV):
-    """Bayesian optimization search wrapper supporting JSON-encoded tuple/list categories and hierarchical caching.
+class MultiBranchSearchCV(BaseSearchCV):
+    """Multibranch grid/Bayesian search with shared GPU-aware CV evaluation.
 
     Iteration 0 deterministically evaluates the clean baseline starting point:
     augmentations switched off (0.0), minimal regularization (weight_decay=0.0,
     label_smoothing=0.0), all dropouts set to 0.0, and the first option of each
-    Categorical dimension (or explicit ``x0`` if provided).
+    Categorical dimension (or explicit ``x0`` if provided) for Bayesian mode.
     """
 
     def __init__(
         self,
         estimator: Any,
-        search_spaces: Mapping[str, Any],
+        search_spaces: Optional[Mapping[str, Any]] = None,
         n_iter: int = 10,
         cv: Any = None,
         scoring: Any = None,
@@ -5721,6 +5802,7 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
         x0: Optional[Mapping[str, Any]] = None,
         checkpoint_path: Optional[str] = None,
         resume_from_checkpoint: bool = False,
+        search_mode: str = "bayes",
     ):
         self.estimator = estimator
         self.search_spaces = search_spaces
@@ -5738,6 +5820,7 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
         self.x0 = x0
         self.checkpoint_path = checkpoint_path
         self.resume_from_checkpoint = resume_from_checkpoint
+        self.search_mode = search_mode
 
     @staticmethod
     def _default_starting_point(keys: Sequence[str], dimensions: Sequence[Any], base_params: Mapping[str, Any], user_x0: Optional[Mapping[str, Any]] = None) -> List[Any]:
@@ -5783,11 +5866,68 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
                     point.append(int(low) if is_int else float(low))
         return point
 
+    def _fit_grid(self, X: pd.DataFrame, y: Any, groups: Optional[Any]):
+        cv = self.cv or GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
+        cv_splits = list(cv.split(X, y, groups))
+        all_params = list(ParameterGrid(self.search_spaces))
+        if not all_params:
+            raise ValueError("Parameter grid must contain at least one candidate")
+
+        base_params = self.estimator.get_params(deep=True)
+        if self.error_score == "raise":
+            invalid = [candidate_error(params, base_params=base_params) for params in all_params]
+            first_error = next((error for error in invalid if error is not None), None)
+            if first_error is not None:
+                raise InvalidParams(first_error)
+
+        gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        gpu_workers, parallel_folds, parallel_candidates = _gpu_parallel_plan(
+            self.n_jobs, gpu_count, len(cv_splits))
+        devices = tuple(f"cuda:{i}" for i in range(gpu_workers)) if gpu_count else ()
+        error_score = -1.0 if self.error_score == "raise" else float(self.error_score)
+        fold_devices = devices if parallel_folds else None
+        results: List[Tuple[List[float], float]] = []
+
+        if parallel_candidates:
+            from concurrent.futures import ThreadPoolExecutor
+
+            for start in range(0, len(all_params), gpu_workers):
+                batch = all_params[start:start + gpu_workers]
+                tasks = [
+                    (
+                        self.estimator, params, X, y, groups, cv, self.scoring,
+                        error_score, cv_splits, fold_devices, devices[i],
+                    )
+                    for i, params in enumerate(batch)
+                ]
+                with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+                    results.extend(executor.map(_evaluate_grid_candidate, tasks))
+        else:
+            tasks = [
+                (
+                    self.estimator, params, X, y, groups, cv, self.scoring,
+                    error_score, cv_splits, fold_devices, None,
+                )
+                for params in all_params
+            ]
+            results = [_evaluate_grid_candidate(task) for task in tasks]
+
+        all_fold_scores = [scores for scores, _ in results]
+        all_times = [elapsed for _, elapsed in results]
+        if self.verbose and int(self.verbose) > 0:
+            print(f"[Grid] evaluated {len(all_params)} candidates using {gpu_workers} GPU worker(s)", flush=True)
+        return _finalize_search_results(self, all_params, all_fold_scores, all_times, X, y)
+
     def fit(self, X: pd.DataFrame, y: Any, groups: Optional[Any] = None):
+        if self.search_mode == "grid":
+            return self._fit_grid(X, y, groups)
+        if self.search_mode != "bayes":
+            raise ValueError("search_mode must be 'bayes' or 'grid'")
         _require(SKOPT_AVAILABLE, "scikit-optimize")
         from skopt import Optimizer
 
         cv = self.cv or GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=int(self.random_state or 42))
+        cv_splits = list(cv.split(X, y, groups))
         space_dict = prepare_bayesian_space(self.search_spaces, skopt_available=True)
         keys = list(space_dict.keys())
         dimensions = [space_dict[k] for k in keys]
@@ -5829,51 +5969,19 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
                 if self.verbose and int(self.verbose) > 0:
                     print(f"[Bayes resume] {done} candidates restored from {ckpt}", flush=True)
 
-        def _checkpoint():
-            if not ckpt:
-                return
-            try:
-                _write_bayes_checkpoint(ckpt, {
-                    "keys": keys, "x_obs": x_obs, "y_obs": y_obs,
-                    "params": all_params, "fold_scores": all_fold_scores,
-                    "times": all_times, "n_iter": total_iters,
-                    "best_score": max((-v for v in y_obs), default=None),
-                    "random_state": int(self.random_state or 42),
-                    "cache_version": CACHE_VERSION,
-                    "space_keys": keys,
-                    "saved_at": time.time(),
-                })
-            except Exception as exc:
-                warnings.warn(f"Bayes checkpoint write failed: {exc}", RuntimeWarning)
-
-        # Point 6: 2 candidates in parallel, one per GPU, when requested and
-        # available. Sequential otherwise (identical ask/tell semantics).
-        parallel = 2 if (int(self.n_jobs or 1) >= 2 and torch.cuda.is_available()
-                         and torch.cuda.device_count() >= 2) else 1
-        # Threads, not spawn: notebook-safe, shared feature cache, torch
-        # releases the GIL on GPU work; each thread pins its own device.
-        # Parent alone owns skopt ask/tell; pair order preserved, never
-        # completion order. Thread failure -> penalised valid score, still told.
-        def _eval_thread(task):
-            decoded, device = task
-            try:
-                if torch.cuda.is_available():
-                    torch.cuda.set_device(device)
-                    torch.backends.cudnn.benchmark = True
-                return _evaluate_candidate_cv(
-                    self.estimator, decoded, X, y, groups, cv, self.scoring,
-                    error_score=-1.0 if self.error_score == "raise" else float(self.error_score),
-                    device_override=device)
-            except Exception as exc:
-                warnings.warn(f"Parallel candidate failed ({exc}); penalised valid score", RuntimeWarning)
-                n_splits = len(list(cv.split(X, y, groups)))
-                return [0.0] * n_splits, 0.0
-
+        # Point 6: use both GPUs for folds when CV has multiple splits; with
+        # one split, evaluate two Bayesian candidates at once instead.
+        gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        gpu_workers, parallel_folds, parallel_candidates = _gpu_parallel_plan(
+            self.n_jobs, gpu_count, len(cv_splits))
+        devices = tuple(f"cuda:{i}" for i in range(gpu_workers)) if gpu_count else ()
+        # Threads are notebook-safe. The parent alone owns skopt ask/tell,
+        # preserving candidate order and avoiding concurrent optimizer access.
         initial_point = self._default_starting_point(keys, dimensions, base_params, self.x0)
         best_so_far = max((-v for v in y_obs), default=-float("inf"))
         try:
             while done < total_iters:
-                batch_n = 1 if done == 0 else min(parallel, total_iters - done)
+                batch_n = 1 if done == 0 or not parallel_candidates else min(gpu_workers, total_iters - done)
                 if done == 0:
                     points = [initial_point]
                 elif batch_n == 1:
@@ -5892,15 +6000,27 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
                 todo = [i for i, r in enumerate(results) if r is None]
                 if todo:
                     err_sc = -1.0 if self.error_score == "raise" else float(self.error_score)
-                    if parallel == 2 and len(todo) > 1:
+                    if parallel_candidates and len(todo) > 1:
                         from concurrent.futures import ThreadPoolExecutor
-                        tasks = [(decoded_batch[i], f"cuda:{j % 2}") for j, i in enumerate(todo)]
-                        with ThreadPoolExecutor(max_workers=2) as _ex:
-                            evaluated = list(_ex.map(_eval_thread, tasks))  # order preserved
+                        tasks = [
+                            (
+                                self.estimator, decoded_batch[i], devices[j % gpu_workers],
+                                X, y, groups, cv, self.scoring,
+                                -1.0 if self.error_score == "raise" else float(self.error_score),
+                                cv_splits,
+                            )
+                            for j, i in enumerate(todo)
+                        ]
+                        with ThreadPoolExecutor(max_workers=gpu_workers) as _ex:
+                            evaluated = list(_ex.map(_evaluate_bayes_candidate_thread, tasks))
                     else:
-                        evaluated = [_evaluate_candidate_cv(
-                            self.estimator, decoded_batch[i], X, y, groups, cv,
-                            self.scoring, error_score=err_sc) for i in todo]
+                        evaluated = []
+                        for i in todo:
+                            evaluated.append(_evaluate_candidate_cv(
+                                self.estimator, decoded_batch[i], X, y, groups, cv,
+                                self.scoring, error_score=err_sc,
+                                fold_splits=cv_splits,
+                                fold_devices=devices if parallel_folds else None))
                     for i, res in zip(todo, evaluated):
                         results[i] = res
                         cache[sigs[i]] = res
@@ -5914,7 +6034,10 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
                     all_fold_scores.append(fold_scores)
                     all_times.append(elapsed)
                     done += 1
-                    _checkpoint()  # point 16: after every candidate
+                    _save_bayes_search_checkpoint(
+                        ckpt, keys, x_obs, y_obs, all_params, all_fold_scores,
+                        all_times, total_iters, int(self.random_state or 42),
+                    )
                     if self.verbose and int(self.verbose) > 0:
                         print(f"[Bayes {done}/{total_iters}] cv_score={mean_sc:.4f} | "
                               f"best={best_so_far:.4f} ({elapsed:.1f}s)", flush=True)
@@ -5922,7 +6045,9 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
             pass
         self.x_obs_, self.y_obs_ = x_obs, y_obs
         return _finalize_search_results(self, all_params, all_fold_scores, all_times, X, y)
-    # Inherits predict / predict_proba / score from BaseSearchCV
+
+
+HierarchicalBayesSearchCV = MultiBranchSearchCV
 
 
 # -- Data loading & validation protocol helpers ------------------------------

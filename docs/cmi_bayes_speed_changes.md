@@ -6,11 +6,14 @@ branch 200-800, expanded knobs, 1200s cap, early stopping / regularisation /
 augmentation / architecture caps unchanged.
 
 Applied as a three-way patch (Kaggle v3 snapshot -> speed version) onto this
-repo's older `src/utils.py`, preserving repo code. Newer Kaggle-only
-features in the snapshot (composite target, mixup, phase head, EMA) were
-NOT imported; conflicts resolved to repo behaviour plus speed changes only.
-Notebook added as `notebooks/multibranch_v4_cmi_bayes.ipynb` (Cell 5
-`n_jobs = 2` activates point 6). Smoke test: `tests/test_cmi_bayes_speed_smoke.py`.
+repo's older `src/utils.py`, preserving repo code. Newer Kaggle-only changes
+from the snapshot (composite target, mixup, phase head, EMA) were not imported;
+the repository's existing behavior for these remained intact while the speed
+changes were integrated.
+Integrated into the existing `notebooks/multibranch.ipynb` (1200-second
+candidate cap; Bayes/grid search use `n_jobs = -1` to use every available GPU).
+Smoke test:
+`tests/test_cmi_bayes_speed_smoke.py`.
 
 ## Per point
 
@@ -41,14 +44,15 @@ Notebook added as `notebooks/multibranch_v4_cmi_bayes.ipynb` (Cell 5
    fallback on OOM), labels staged too. Batches index tensors; sensor-drop
    done with tensor ops. Loss/correct are FP32/long GPU accumulators,
    `.item()` once per epoch. `zero_grad(set_to_none=True)` retained.
-6. **Both T4s parallel** (`HierarchicalBayesSearchCV.fit`, Cell 5 n_jobs=2):
-   `opt.ask(n_points=2)`, two threads, one candidate pinned to cuda:0, other
-   cuda:1 via `estimator__device` override + thread-local `set_device`.
-   Threads chosen over spawn: notebook-safe, shared feature cache, torch
-   releases GIL on GPU work. Parent alone owns skopt; results told in pair
-   order, never completion order. Thread exception -> penalised valid 0.0
-   fold scores, still told. Sequential when n_jobs<2 or <2 GPUs. First
-   candidate (initial point) runs single, then pairs; handles odd remainder.
+6. **GPU-pinned parallel search** (`MultiBranchSearchCV`): with multiple CV
+   splits, evaluate one candidate
+   and queue its folds across all available GPUs; with a single split, evaluate
+   multiple candidates concurrently, one per GPU. Threads pin each fold or
+   candidate via `estimator__device` and thread-local `set_device`. Bayes
+   retains parent-only skopt ask/tell and ordered results; grid results also
+   remain in parameter-grid order. Sequential when only one GPU worker is
+   requested or available. Bayes' initial candidate remains unpaired, though
+   its folds can still use multiple GPUs.
 9. **cudnn.benchmark=True** at import, in fit, and in parallel threads.
    Note: epoch 1 pays kernel autotune sweep per new shape.
 10. **Validation** (`_evaluate_chunks`): `inference_mode`, eval batch
@@ -89,9 +93,9 @@ First Kaggle run should be watched on candidate 1-3 for NaN/OOM.
 
 ## Risks / DeepSeek-sensitive choices
 
-- Threads share global RNG/module state; per-candidate seeds are set inside
-  fit, but concurrent fits can interleave torch/numpy RNG draws. Scores may
-  differ slightly from sequential even for identical params.
+- Threads share global RNG/module state; per-fold/candidate seeds are set
+  inside fit, but concurrent fits can interleave torch/numpy RNG draws.
+  Scores may differ slightly from sequential even for identical params.
 - Two candidates share CPU for extraction; cache helps after first build per
   config, but first pair may contend.
 - GPU-resident staging doubles chunk memory (numpy + tensors). OOM fallback
