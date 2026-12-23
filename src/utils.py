@@ -1756,12 +1756,15 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 continue
             mean, std = self.scalers_[name]
             arr = (chunks["branches"][name] - mean) / std
-            arr = np.clip(arr, -self.static_clip * 5, self.static_clip * 5)
+            if self.static_clip is not None:
+                arr = np.clip(arr, -self.static_clip * 5, self.static_clip * 5)
             arr = arr * chunks["masks"][name][:, :, None] * chunks["present"][:, j][:, None, None]
             branches[name] = arr.astype(np.float32)
         out["branches"] = branches
         mean, std = self.static_scaler_
-        static = np.clip((chunks["static"] - mean) / std, -float(self.static_clip), float(self.static_clip))
+        static = (chunks["static"] - mean) / std
+        if self.static_clip is not None:
+            static = np.clip(static, -float(self.static_clip), float(self.static_clip))
         out["static"] = static.astype(np.float32)
         return out
 
@@ -5057,6 +5060,8 @@ def _encode_skopt_item(val: Any) -> Any:
     """Encode non-scalar objects (tuples, lists, dicts) as JSON strings for skopt Categorical."""
     if isinstance(val, (tuple, list, dict)):
         return json.dumps(val)
+    if isinstance(val, (set, frozenset)):
+        return json.dumps(sorted(val, key=repr))
     return val
 
 
@@ -5191,6 +5196,13 @@ def prepare_bayesian_space(space: Mapping[str, Any], skopt_available: bool = SKO
     for k, v in space.items():
         if isinstance(v, ParamSpec):
             out[k] = v.to_skopt(skopt_available=True)
+        elif isinstance(v, SkCategorical):
+            # Notebook spaces already contain skopt Categorical dimensions whose
+            # categories may be tuples/lists/dicts (bands, crop ranges, ...).
+            # skopt treats a tuple category as an array in space.distance(),
+            # crashing ask() with "truth value of an array ... is ambiguous".
+            # JSON-encode structured categories; _decode_skopt_params restores them.
+            out[k] = SkCategorical([_encode_skopt_item(c) for c in v.categories])
         elif isinstance(v, (list, tuple)):
             out[k] = SkCategorical([_encode_skopt_item(x) for x in v])
         else:
