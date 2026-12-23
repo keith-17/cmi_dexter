@@ -1495,8 +1495,67 @@ def canonicalize_handedness_frame(
                     q_out = q.copy()
                     q_out[valid] = q_new
                     out.loc[flip_mask, qcols] = q_out
+            # 180-degree spatial rotation of each 8x8 ToF grid (v_p -> v_{63-p})
+            for s in range(1, 6):
+                scols = [f"tof_{s}_v{p}" for p in range(64)]
+                if all(c in out.columns for c in scols):
+                    grid = out.loc[flip_mask, scols].to_numpy(copy=True)
+                    out.loc[flip_mask, scols] = grid[:, ::-1]
+            # Swap opposing thermopile pairs (2<->4, 3<->5) under 180-degree mount rotation
+            for a, b in (("thm_2", "thm_4"), ("thm_3", "thm_5")):
+                if a in out.columns and b in out.columns:
+                    va = out.loc[flip_mask, a].to_numpy(copy=True)
+                    vb = out.loc[flip_mask, b].to_numpy(copy=True)
+                    out.loc[flip_mask, a] = vb
+                    out.loc[flip_mask, b] = va
 
     return out
+
+
+def detect_upside_down_subjects(
+    df: pd.DataFrame,
+    *,
+    subject_col: str = "subject",
+    acc_cols: Sequence[str] = ("acc_x", "acc_y", "acc_z"),
+    rot_cols: Sequence[str] = ("rot_w", "rot_x", "rot_y", "rot_z"),
+    z_threshold: float = -0.35,
+) -> Tuple[str, ...]:
+    """Detect subjects whose wrist sensor appears mounted 180 degrees upside-down.
+
+    Uses ``scipy.spatial.transform.Rotation`` to transform body-frame acceleration
+    into the world frame (or inspects body-frame Z-axis gravity projection when
+    quaternions are absent) and flags subjects whose median aligned gravity-axis
+    projection is strongly inverted relative to the cohort.
+    """
+    if len(df) == 0 or subject_col not in df.columns:
+        return ()
+    if not all(c in df.columns for c in acc_cols):
+        return ()
+    has_rot = all(c in df.columns for c in rot_cols)
+    flipped: List[str] = []
+    for subj, grp in df.groupby(subject_col, sort=False):
+        acc = grp[list(acc_cols)].to_numpy(dtype=np.float64, copy=False)
+        acc_ok = np.isfinite(acc).all(axis=1)
+        if not acc_ok.any():
+            continue
+        if has_rot:
+            q = grp[list(rot_cols)].to_numpy(dtype=np.float64, copy=False)
+            norms = np.linalg.norm(np.nan_to_num(q), axis=1)
+            ok = acc_ok & np.isfinite(q).all(axis=1) & (norms > 1e-12)
+            if ok.any():
+                rot = Rotation.from_quat((q[ok] / norms[ok, None])[:, [1, 2, 3, 0]])
+                world_acc = rot.apply(acc[ok])
+                mag = np.maximum(np.linalg.norm(world_acc, axis=1), 1e-6)
+                z_proj = float(np.nanmedian(world_acc[:, 2] / mag))
+                if z_proj < float(z_threshold):
+                    flipped.append(str(subj))
+                continue
+        # Fallback without valid quaternions: check body-frame Z gravity ratio
+        mag = np.maximum(np.linalg.norm(acc[acc_ok], axis=1), 1e-6)
+        z_proj = float(np.nanmedian(acc[acc_ok, 2] / mag))
+        if z_proj < float(z_threshold):
+            flipped.append(str(subj))
+    return tuple(flipped)
 
 
 def apply_filter_1d_or_2d(

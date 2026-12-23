@@ -139,6 +139,7 @@ try:
         contiguous_runs,
         descriptor_subset_modes,
         detect_peak_anchor_starts,
+        detect_upside_down_subjects,
         detrend_values,
         fill_missing_time,
         find_data_root,
@@ -272,6 +273,7 @@ except ImportError:
         contiguous_runs,
         descriptor_subset_modes,
         detect_peak_anchor_starts,
+        detect_upside_down_subjects,
         detrend_values,
         fill_missing_time,
         find_data_root,
@@ -388,11 +390,22 @@ cadence_estimate = acf_cadence_estimate
 # ---------------------------------------------------------------------------
 
 STATIC_SOURCES = ("acc_mag", "lin_mag", "ang_speed", "thm_mean", "tof_mean")
-STATIC_BACKENDS = ("none", "tsfel", "tsfresh", "catch22", "tsflex", "seglearn", "sktime")
+STATIC_BACKENDS = (None, "none", "tsfel", "tsfresh", "catch22", "tsflex", "seglearn", "sktime")
 TSFEL_DOMAINS = TSFEL_ALL_DOMAINS
 IMU_FEATURE_PRESETS = (None, "public_core", "public_core_jerk")
 FILTER_MODES = ("none", "lowpass", "highpass", "bandpass", "median", "savgol", "median_lowpass", "wavelet")
 BASELINE_MODES = ("none", "first_n_seconds", "sequence_mean")
+QUAT_CONTINUITY_MODES = ("raw", "rot6d", "sign_aligned")
+SCALING_MODES = ("standard", "robust", "none")
+EXTENDED_MODALITIES = ("imu", "rot", "thm", "tof")
+MODALITY_ALIASES = {
+    "all": ("imu", "rot", "thm", "tof"),
+    "imu_only": ("imu",),
+    "imu_rot": ("imu", "rot"),
+    "imu_thm": ("imu", "thm"),
+    "imu_tof": ("imu", "tof"),
+    "tof_thm": ("tof", "thm"),
+}
 LINEAR_ACC_FRAMES = ("body", "world")
 DESCRIPTOR_NAMING_MODES = ("legacy", "canonical")
 ROTATION_MODE_SET = {"quaternion", "angular_velocity", "euler", "rot6d", "angular_distance", "angular_accel", "angular_jerk"}
@@ -442,6 +455,11 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         modalities="all",
         canonicalize_handedness=False,
         handedness_col="handedness",
+        fix_upside_down_orientation=False,
+        world_frame_acc=False,
+        quat_continuity_mode="raw",
+        tof_diff_mode=False,
+        scaling_mode="standard",
         imu_feature_preset=None,
         linear_acc_frame="body",
         lag_diff_scales=None,
@@ -502,6 +520,11 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         self.modalities = modalities
         self.canonicalize_handedness = canonicalize_handedness
         self.handedness_col = handedness_col
+        self.fix_upside_down_orientation = fix_upside_down_orientation
+        self.world_frame_acc = world_frame_acc
+        self.quat_continuity_mode = quat_continuity_mode
+        self.tof_diff_mode = tof_diff_mode
+        self.scaling_mode = scaling_mode
         self.imu_feature_preset = imu_feature_preset
         self.linear_acc_frame = linear_acc_frame
         self.lag_diff_scales = lag_diff_scales
@@ -545,20 +568,28 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         return self.signal_descriptors if self.signal_descriptors.enabled() else None
 
     def active_modalities(self) -> set:
-        mods = _pipe_modes(self.modalities, MODALITIES, name="modalities")
+        mods = _pipe_modes(self.modalities, EXTENDED_MODALITIES, name="modalities", aliases=MODALITY_ALIASES)
         if not mods:
             mods = set(MODALITIES)
-        mods.add("imu")
-        return mods
+        if "rot" in mods:
+            mods.add("imu")
+        branch_mods = mods & set(MODALITIES)
+        if not branch_mods:
+            branch_mods = {"imu"}
+        return branch_mods
 
     def branch_rates(self) -> Dict[str, float]:
         """Sample rate (Hz) of each enabled branch array."""
         mods = self.active_modalities()
-        rates = {"imu": positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate")}
+        rates: Dict[str, float] = {}
+        if "imu" in mods:
+            rates["imu"] = positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate")
         if "thm" in mods and self.thm_modes is not None:
             rates["thm"] = positive_rate(self.thm_target_sampling_rate or self.thm_native_sampling_rate, "thm rate")
         if "tof" in mods and self.tof_modes is not None:
             rates["tof"] = positive_rate(self.tof_target_sampling_rate or self.tof_native_sampling_rate, "tof rate")
+        if not rates:
+            rates["imu"] = positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate")
         return rates
 
     def branch_names(self) -> List[str]:
@@ -636,6 +667,10 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             raise InvalidParams(f"filter_mode must be one of {FILTER_MODES}")
         if self.baseline_mode not in BASELINE_MODES:
             raise InvalidParams(f"baseline_mode must be one of {BASELINE_MODES}")
+        if self.quat_continuity_mode not in QUAT_CONTINUITY_MODES:
+            raise InvalidParams(f"quat_continuity_mode must be one of {QUAT_CONTINUITY_MODES}")
+        if self.scaling_mode not in SCALING_MODES:
+            raise InvalidParams(f"scaling_mode must be one of {SCALING_MODES}")
         if self.descriptor_naming not in DESCRIPTOR_NAMING_MODES:
             raise InvalidParams(f"descriptor_naming must be one of {DESCRIPTOR_NAMING_MODES}")
         if not 0.0 <= float(self.min_observed_fraction) <= 1.0:
@@ -658,7 +693,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             if self.window_lengths()[name] < 4:
                 raise InvalidParams(f"window_seconds is too short for the {name} branch at {rate:g} Hz")
         opts = self.signal_descriptor_options()
-        if opts is not None:
+        if opts is not None and "imu" in rates:
             opts.validate(rates["imu"])
         return self
 
@@ -690,6 +725,8 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             names += ["lin_x", "lin_y", "lin_z"]
             if self.use_linear_acc_magnitude or preset is not None:
                 names.append("lin_mag")
+        if self.world_frame_acc:
+            names += ["world_acc_x", "world_acc_y", "world_acc_z"]
         if "jerk" in acc:
             names += ["jerk_x", "jerk_y", "jerk_z"]
         if "quaternion" in rot or bool(self.orientation_features):
@@ -704,7 +741,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             names += ["ang_acc_x", "ang_acc_y", "ang_acc_z"]
         if "angular_jerk" in rot:
             names += ["ang_jerk_x", "ang_jerk_y", "ang_jerk_z"]
-        if "rot6d" in rot:
+        if "rot6d" in rot or self.quat_continuity_mode == "rot6d":
             names += [f"rot6d_{k}" for k in range(6)]
         if "euler" in rot:
             names += ["euler_x", "euler_y", "euler_z"]
@@ -742,7 +779,11 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             if "block_4x4" in tof:
                 _, b4_names = compute_tof_block_channels(np.zeros((0, 320)), block_size=4, include_temporal_diff=True)
                 cols += b4_names
+            if self.tof_diff_mode:
+                cols += [f"tof_diff_sensor_mean_{i}" for i in range(1, 6)] + ["tof_diff_mean", "tof_diff_abs_mean"]
             names["tof"] = cols
+        if "imu" not in rates:
+            names.pop("imu", None)
         return names
 
     # -- fitting ---------------------------------------------------------------
@@ -777,10 +818,15 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         self.validate()
         if self.sequence_col not in X:
             raise ValueError(f"X must contain {self.sequence_col!r}")
-        work_df = (
-            canonicalize_handedness_frame(X, handedness_col=self.handedness_col)
-            if self.canonicalize_handedness else X
-        )
+        flip_subjects = detect_upside_down_subjects(X) if self.fix_upside_down_orientation else ()
+        if self.canonicalize_handedness or flip_subjects:
+            work_df = canonicalize_handedness_frame(
+                X,
+                handedness_col=self.handedness_col if self.canonicalize_handedness else "__disabled__",
+                mount_flip_subjects=flip_subjects,
+            )
+        else:
+            work_df = X
         names = self.channel_names()
         rates = self.branch_rates()
         wins = self.window_lengths()
@@ -799,8 +845,9 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         mask = {name: [] for name in rates}
         extra = {"obs_axes": [], "q_obs": [], "row_present": [], "obs_thm": [], "obs_tof": []}
         present, seq_ids, win_idx, win_starts_s, seq_durs_s, thm_seq_bases = [], [], [], [], [], []
-        fs_imu = rates["imu"]
-        stride_imu = max(1, int(round(wins["imu"] * float(self.stride_ratio))))
+        primary_mod = "imu" if "imu" in rates else next(iter(rates))
+        fs_primary = rates[primary_mod]
+        stride_primary = max(1, int(round(wins[primary_mod] * float(self.stride_ratio))))
         for seq_id, positions in groups.items():
             prepared = self._prepare_sequence_arrays(
                 counter_seq=counter_all[positions] if counter_all is not None else None,
@@ -810,13 +857,13 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 tof_seq=tof_all[positions] if tof_all is not None else None,
                 n_seq_rows=len(positions),
             )
-            n_imu = len(prepared["imu"])
-            seq_dur = float(n_imu) / fs_imu
+            n_primary = len(prepared[primary_mod])
+            seq_dur = float(n_primary) / fs_primary
             starts = window_starts(
-                n_imu, wins["imu"], stride_imu,
+                n_primary, wins[primary_mod], stride_primary,
                 self.final_window_mode, self.max_windows_per_sequence, self.window_cap_policy)
-            for k, s_imu in enumerate(starts):
-                t0 = s_imu / fs_imu
+            for k, s_prim in enumerate(starts):
+                t0 = s_prim / fs_primary
                 for name in rates:
                     arr = prepared[name]
                     start = int(round(t0 * rates[name]))
@@ -827,12 +874,13 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                     m[:len(seg)] = True
                     acc[name].append(out)
                     mask[name].append(m)
-                for key, src_key, name in (("obs_axes", "obs_axes", "imu"), ("q_obs", "q_obs", "imu"),
-                                           ("row_present", "row_present", "imu")):
+                fs_imu_obs = rates.get("imu", positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate"))
+                win_imu_obs = wins.get("imu", seconds_to_samples(self.window_seconds, fs_imu_obs))
+                for key, src_key in (("obs_axes", "obs_axes"), ("q_obs", "q_obs"), ("row_present", "row_present")):
                     arr = prepared[src_key]
-                    start = int(round(t0 * rates[name]))
-                    seg = arr[start:start + wins[name]]
-                    out = np.zeros((wins[name],) + arr.shape[1:], dtype=bool)
+                    start = int(round(t0 * fs_imu_obs))
+                    seg = arr[start:start + win_imu_obs]
+                    out = np.zeros((win_imu_obs,) + arr.shape[1:], dtype=bool)
                     out[:len(seg)] = seg
                     extra[key].append(out)
                 for key, name in (("obs_thm", "thm"), ("obs_tof", "tof")):
@@ -940,7 +988,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 idx = np.r_[idx, np.full(len(out) - len(idx), len(filled) - 1)]
             return out, observed_rows[idx]
 
-        fs_i = rates["imu"]
+        fs_i = rates.get("imu", positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate"))
         names, need_linear, need_ang = self._imu_plan()
         acc_rows = place_dense(acc_seq)
         acc_obs_rows = np.isfinite(acc_rows)
@@ -959,7 +1007,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         present_row = row_present[np.clip(idx_acc, 0, n_rows - 1)]
         quats_rows = place_dense(rot_seq)
         q_valid_rows = np.isfinite(quats_rows).all(axis=1) & (np.linalg.norm(np.nan_to_num(quats_rows), axis=1) > 0)
-        if self.fix_quaternion_sign:
+        if self.fix_quaternion_sign or self.quat_continuity_mode == "sign_aligned":
             quats_rows = fix_quaternion_continuity(quats_rows)
         rot_native = float(self.rot_native_sampling_rate)
         q_fill, _ = fill_missing_time(np.where(q_valid_rows[:, None], quats_rows, np.nan), fill_value=0.0)
@@ -978,6 +1026,13 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             for i, a in enumerate("xyz"):
                 columns[f"lin_{a}"] = lin[:, i]
             columns["lin_mag"] = np.linalg.norm(lin, axis=1)
+        if self.world_frame_acc and n_imu:
+            world_acc = remove_gravity_quaternion(
+                acc, q_res, q_valid=q_obs, mode=self.linear_acc_mode, frame="world",
+                fs=fs_i, highpass_hz=float(self.highpass_hz), use_highpass_fallback=bool(self.use_highpass_fallback),
+            )
+            for i, a in enumerate("xyz"):
+                columns[f"world_acc_{a}"] = world_acc[:, i]
         if n_imu:
             jerk = np.vstack([np.zeros((1, 3)), np.diff(acc, axis=0) * fs_i])
             for i, a in enumerate("xyz"):
@@ -1140,6 +1195,12 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         if "block_4x4" in tof:
             b4, _ = compute_tof_block_channels(rows, block_size=4, include_temporal_diff=True)
             parts.append(b4)
+        if self.tof_diff_mode:
+            s_mean_f = np.nan_to_num(s_mean, nan=0.0)
+            s_diff = np.vstack([np.zeros((1, s_mean_f.shape[1])), np.diff(s_mean_f, axis=0)]) if len(s_mean_f) else np.zeros((0, TOF_SHAPE[0]))
+            p_mean_f = np.nan_to_num(pooled[:, 0:1], nan=0.0)
+            p_diff = np.vstack([np.zeros((1, 1)), np.diff(p_mean_f, axis=0)]) if len(p_mean_f) else np.zeros((0, 1))
+            parts.append(np.concatenate([s_diff, p_diff, np.abs(p_diff)], axis=1))
         values = np.concatenate(parts, axis=1)
         out, obs = to_rate(values, native, target, any_valid)
         if not valid.any():
@@ -1152,9 +1213,10 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         _, _, _, _, wanted = self._modes()
         names = chunks["channel_names"]
         rates = chunks["rates"]
-        imu = chunks["branches"]["imu"]
-        imu_mask = chunks["masks"]["imu"]
-        obs_imu = chunks["obs_axes"].all(axis=-1) & imu_mask
+        has_imu = "imu" in chunks["branches"]
+        imu = chunks["branches"]["imu"] if has_imu else None
+        imu_mask = chunks["masks"]["imu"] if has_imu else None
+        obs_imu = (chunks["obs_axes"].all(axis=-1) & imu_mask) if has_imu else None
         sources: Dict[str, Dict[str, np.ndarray]] = {}
 
         def channel(branch, label):
@@ -1164,13 +1226,13 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             idx = [names["imu"].index(f"{prefix}_{a}") for a in "xyz"]
             return imu[:, :, idx]
 
-        if "acc_mag" in wanted:
+        if has_imu and "acc_mag" in wanted:
             sources["acc_mag"] = {"x": np.linalg.norm(vector("acc"), axis=-1), "fs": rates["imu"], "obs": obs_imu,
                                   "mask": imu_mask, "branch": 0}
-        if "lin_mag" in wanted and "lin_x" in names["imu"]:
+        if has_imu and "lin_mag" in wanted and "lin_x" in names["imu"]:
             sources["lin_mag"] = {"x": np.linalg.norm(vector("lin"), axis=-1), "fs": rates["imu"], "obs": obs_imu,
                                   "mask": imu_mask, "branch": 0}
-        if "ang_speed" in wanted and "ang_x" in names["imu"]:
+        if has_imu and "ang_speed" in wanted and "ang_x" in names["imu"]:
             sources["ang_speed"] = {"x": np.linalg.norm(vector("ang"), axis=-1), "fs": rates["imu"],
                                     "obs": chunks["q_obs"] & imu_mask, "mask": imu_mask, "branch": 0}
         if "thm_mean" in wanted and "thm" in rates:
@@ -1213,7 +1275,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
 
     def _signal_descriptor_features(self, chunks):
         opts = self.signal_descriptor_options()
-        if opts is None:
+        if opts is None or "imu" not in chunks["branches"]:
             return {}, None
         rates = chunks["rates"]
         names = chunks["channel_names"]["imu"]
@@ -1310,7 +1372,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         )
         # Record temporal branch channels in manifest
         for b_name, ch_list in chunks["channel_names"].items():
-            b_fs = float(rates.get(b_name, rates["imu"]))
+            b_fs = float(rates.get(b_name, next(iter(rates.values()))))
             for ch in ch_list:
                 manifest.add(
                     FeatureManifestEntry(
@@ -1374,7 +1436,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
 
         # 4. Optional multi-scale sub-window summaries (tsflex-backed)
         ms_scales = self._parsed_window_seconds_list()
-        if ms_scales and n:
+        if ms_scales and n and "imu" in chunks["branches"]:
             ms_cols = compute_multiscale_window_summaries(
                 chunks["branches"]["imu"],
                 chunks["masks"]["imu"],
@@ -1467,8 +1529,25 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         return out
 
     # -- scaling -----------------------------------------------------------------
+    def _fit_center_scale(self, arr_2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Fit per-column (center, scale) via sklearn StandardScaler / RobustScaler or identity."""
+        n_cols = arr_2d.shape[1]
+        if self.scaling_mode == "none" or len(arr_2d) == 0 or n_cols == 0:
+            return np.zeros(n_cols, dtype=np.float32), np.ones(n_cols, dtype=np.float32)
+        if self.scaling_mode == "robust":
+            from sklearn.preprocessing import RobustScaler
+            sc = RobustScaler().fit(arr_2d)
+            center = np.nan_to_num(sc.center_, nan=0.0)
+            scale = np.where(np.isfinite(sc.scale_) & (sc.scale_ > 1e-6), sc.scale_, 1.0)
+            return center.astype(np.float32), scale.astype(np.float32)
+        from sklearn.preprocessing import StandardScaler
+        sc = StandardScaler().fit(arr_2d)
+        center = np.nan_to_num(sc.mean_, nan=0.0)
+        scale = np.where(np.isfinite(sc.scale_) & (sc.scale_ > 1e-6), sc.scale_, 1.0)
+        return center.astype(np.float32), scale.astype(np.float32)
+
     def fit_scalers(self, chunks: Dict[str, Any]):
-        """Per-channel mean/std over present, real (unpadded) samples; static column z-scores."""
+        """Per-channel center/scale over present, real (unpadded) samples; static column scaling."""
         self.channel_names_ = {k: list(v) for k, v in chunks["channel_names"].items()}
         self.rates_ = dict(chunks["rates"])
         self.scalers_ = {}
@@ -1487,15 +1566,9 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 if obs_mask.any():
                     mask = obs_mask
             flat = arr[mask]
-            if len(flat):
-                mean, std = flat.mean(axis=0), flat.std(axis=0)
-            else:
-                mean, std = np.zeros(arr.shape[2]), np.ones(arr.shape[2])
-            self.scalers_[name] = (mean.astype(np.float32), np.where(std > 1e-6, std, 1.0).astype(np.float32))
+            self.scalers_[name] = self._fit_center_scale(flat)
         static = chunks["static"]
-        mean = static.mean(axis=0) if len(static) else np.zeros(static.shape[1])
-        std = static.std(axis=0) if len(static) else np.ones(static.shape[1])
-        self.static_scaler_ = (mean.astype(np.float32), np.where(std > 1e-6, std, 1.0).astype(np.float32))
+        self.static_scaler_ = self._fit_center_scale(static)
         self.static_names_ = list(chunks["static_names"])
         self.descriptor_feature_names_ = list(chunks["descriptor_feature_names"])
         if "feature_manifest" in chunks:
@@ -1588,6 +1661,9 @@ class TSAugmentor(BaseAugmentor):
         temporal_num_masks=0, temporal_mask_frac=0.0, temporal_mask_fill="ffill",
         channel_drop_prob=0.0, sensor_drop_prob=0.0, sensor_drop_joint_prob=0.0,
         per_modality_augmentation=False,
+        quat_sign_flip_p=0.0, modality_dropout_p=0.0,
+        mixup_mode="none", mixup_alpha=0.2,
+        time_stretch_range=(1.0, 1.0), time_shift_range=(0.0, 0.0),
         random_state=None,
     ):
         self.prob = prob
@@ -1610,6 +1686,12 @@ class TSAugmentor(BaseAugmentor):
         self.sensor_drop_prob = sensor_drop_prob
         self.sensor_drop_joint_prob = sensor_drop_joint_prob
         self.per_modality_augmentation = per_modality_augmentation
+        self.quat_sign_flip_p = quat_sign_flip_p
+        self.modality_dropout_p = modality_dropout_p
+        self.mixup_mode = mixup_mode
+        self.mixup_alpha = mixup_alpha
+        self.time_stretch_range = time_stretch_range
+        self.time_shift_range = time_shift_range
         self.random_state = random_state
 
     # -- configuration -------------------------------------------------------
@@ -1732,6 +1814,33 @@ class TSAugmentor(BaseAugmentor):
 
         if self.per_modality_augmentation and modality == "imu" and channel_names is not None:
             out = TsaugAdapter.protect_quaternion_norm(out, channel_names)
+        if float(self.quat_sign_flip_p) > 0.0 and modality == "imu" and channel_names is not None:
+            q_idx = [i for i, c in enumerate(channel_names) if c in ("rot_w", "rot_x", "rot_y", "rot_z")]
+            if q_idx:
+                flip_rows = gate & (rng.random(n) < float(self.quat_sign_flip_p))
+                if flip_rows.any():
+                    out[np.ix_(np.flatnonzero(flip_rows), np.arange(length), q_idx)] *= -1.0
+        ts_range = _structured(self.time_stretch_range)
+        if isinstance(ts_range, (tuple, list)) and len(ts_range) == 2 and (float(ts_range[0]) < 1.0 or float(ts_range[1]) > 1.0):
+            from scipy.signal import resample as _sp_resample
+            lo_s, hi_s = float(ts_range[0]), float(ts_range[1])
+            s_idx = np.flatnonzero(gate & (~protect) & (rng.random(n) < float(self.per_aug_prob)))
+            for i_s in s_idx:
+                factor = float(rng.uniform(lo_s, hi_s))
+                new_len = max(4, int(round(length * factor)))
+                if new_len != length:
+                    stretched = _sp_resample(out[i_s], new_len, axis=0)
+                    if new_len >= length:
+                        out[i_s] = stretched[:length]
+                    else:
+                        pad = np.repeat(stretched[-1:], length - new_len, axis=0)
+                        out[i_s] = np.vstack([stretched, pad])
+        sh_range = _structured(self.time_shift_range)
+        if isinstance(sh_range, (tuple, list)) and len(sh_range) == 2 and (abs(float(sh_range[0])) > 0.0 or abs(float(sh_range[1])) > 0.0):
+            max_abs = max(abs(float(sh_range[0])), abs(float(sh_range[1])))
+            sh_idx = np.flatnonzero(gate & (~protect) & (rng.random(n) < float(self.per_aug_prob)))
+            if len(sh_idx):
+                out[sh_idx] = shift_time(out[sh_idx], max_abs, rng)
         return out.astype(x.dtype if x.dtype == np.float32 else np.float64)
 
     def augment_chunks(self, chunks: Dict[str, Any], rng: np.random.Generator) -> Dict[str, Any]:
@@ -1775,8 +1884,9 @@ class TSAugmentor(BaseAugmentor):
     def sample_modality_keep(self, n: int, rng: np.random.Generator) -> np.ndarray:
         """``(n, 3)`` bool keep-matrix for [imu, thm, tof]; thm/tof drop independently or jointly."""
         keep = np.ones((n, 3), dtype=bool)
-        if self.sensor_drop_joint_prob > 0:
-            joint = rng.random(n) < float(self.sensor_drop_joint_prob)
+        eff_joint = max(float(self.sensor_drop_joint_prob), float(self.modality_dropout_p))
+        if eff_joint > 0:
+            joint = rng.random(n) < eff_joint
             keep[joint, 1:] = False
         if self.sensor_drop_prob > 0:
             keep[:, 1] &= rng.random(n) >= float(self.sensor_drop_prob)
@@ -1785,18 +1895,23 @@ class TSAugmentor(BaseAugmentor):
 
 
 # ---------------------------------------------------------------------------
-# 6. Network (tsai backbones per modality + spatial ToF + fusion + estimator)
+# 6. Network (tsai + custom PyTorch backbones + spatial ToF + fusion + estimator)
 # ---------------------------------------------------------------------------
 
 TSAI_ARCHS = (
     "InceptionTimePlus", "ResNetPlus", "FCNPlus", "TCN",
     "TSTPlus", "GRUPlus", "LSTMPlus", "XCMPlus", "Conv1d",
+    "se_resnet_bigru", "se_resnet_bilstm", "coord_temp_cnn_mhsa",
+    "transformer_gru", "modernbert_seq", "vision_2d_grid",
 )
-FUSION_TYPES = ("concat", "attention", "gated")
+FUSION_TYPES = ("concat", "attention", "gated", "cross_attention")
 POOLING_MODES = ("default", "concat_pool", "attention")
-TOF_SPATIAL_MODES = ("auto", "conv2d", "flat")
+TOF_SPATIAL_MODES = ("auto", "conv2d", "2d_cnn", "3d_spatiotemporal", "rolling_stats", "tabular_stats", "flat", "none")
 ACTIVATIONS = ("relu", "gelu", "silu", "elu")
-OPTIMIZERS = ("adamw", "adam", "sgd")
+OPTIMIZERS = ("adamw", "adam", "sgd", "muon_aux_adam")
+TARGET_MODES = ("gesture", "composite_gesture_orient_phase")
+MIXUP_MODES = ("none", "standard", "phase_matched")
+TTA_MODES = ("none", "time_stretch_shift")
 LOSS_NAMES = ("cross_entropy", "focal")
 LR_SCHEDULERS = ("cosine", "plateau", "onecycle", "none")
 SEQUENCE_AGGREGATIONS = ("mean_proba", "last_window", "majority_vote")
@@ -1884,6 +1999,197 @@ class _Conv1dBackbone(nn.Module):
         return self.head(pooled)
 
 
+class _SEBlock1d(nn.Module):
+    """Squeeze-and-Excitation channel recalibration for 1D feature maps (B, C, T)."""
+
+    def __init__(self, channels: int, reduction: int = 8):
+        super().__init__()
+        mid = max(4, channels // max(1, int(reduction)))
+        self.fc = nn.Sequential(
+            nn.Linear(channels, mid),
+            nn.ReLU(),
+            nn.Linear(mid, channels),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.fc(x.mean(dim=-1)).unsqueeze(-1)
+        return x * w
+
+
+class _SEResNetBiRNNBackbone(nn.Module):
+    """Residual SE-1D-CNN + BiGRU/BiLSTM + Additive Attention pooling (B, C_in, T) -> (B, C_out)."""
+
+    def __init__(self, c_in: int, c_out: int, nf: int = 64, depth: int = 3, ks: int = 7,
+                 conv_dropout: float = 0.0, fc_dropout: float = 0.0, use_bn: bool = True,
+                 act: str = "gelu", rnn_type: str = "gru", bidirectional: bool = True):
+        super().__init__()
+        nf = max(8, int(nf))
+        ks = max(3, int(ks)) | 1
+        blocks: List[nn.Module] = []
+        in_ch = int(c_in)
+        for _ in range(max(1, int(depth))):
+            blocks.append(nn.Sequential(
+                nn.Conv1d(in_ch, nf, kernel_size=ks, padding=ks // 2, bias=not use_bn),
+                nn.BatchNorm1d(nf) if use_bn else nn.Identity(),
+                _make_activation(act),
+                _SEBlock1d(nf),
+                nn.Dropout(float(conv_dropout)) if conv_dropout > 0 else nn.Identity(),
+            ))
+            in_ch = nf
+        self.blocks = nn.ModuleList(blocks)
+        rnn_cls = nn.LSTM if rnn_type == "lstm" else nn.GRU
+        self.rnn = rnn_cls(
+            nf, nf, num_layers=1, batch_first=True, bidirectional=bool(bidirectional),
+        )
+        rnn_out = nf * (2 if bidirectional else 1)
+        self.attn = nn.Sequential(nn.Linear(rnn_out, max(8, nf // 2)), nn.Tanh(), nn.Linear(max(8, nf // 2), 1))
+        self.head = nn.Sequential(
+            nn.Dropout(float(fc_dropout)) if fc_dropout > 0 else nn.Identity(),
+            nn.Linear(rnn_out, int(c_out)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = x
+        for blk in self.blocks:
+            out = blk(h)
+            h = out + h if out.shape == h.shape else out
+        seq, _ = self.rnn(h.transpose(1, 2))
+        w = torch.softmax(self.attn(seq), dim=1)
+        pooled = (seq * w).sum(dim=1)
+        return self.head(pooled)
+
+
+class _CoordTempCNNMHSABackbone(nn.Module):
+    """Temporal ResCNN + Multi-Head Self-Attention + Attention Pool (Kirill #1 branch style)."""
+
+    def __init__(self, c_in: int, c_out: int, nf: int = 64, depth: int = 3, ks: int = 7,
+                 num_heads: int = 4, conv_dropout: float = 0.0, fc_dropout: float = 0.0,
+                 use_bn: bool = True, act: str = "gelu"):
+        super().__init__()
+        heads = max(1, int(num_heads))
+        nf = max(heads * 2, (max(8, int(nf)) // heads) * heads)
+        ks = max(3, int(ks)) | 1
+        blocks: List[nn.Module] = []
+        in_ch = int(c_in)
+        for _ in range(max(1, int(depth))):
+            blocks.append(nn.Sequential(
+                nn.Conv1d(in_ch, nf, kernel_size=ks, padding=ks // 2, bias=not use_bn),
+                nn.BatchNorm1d(nf) if use_bn else nn.Identity(),
+                _make_activation(act),
+                _SEBlock1d(nf),
+                nn.Dropout(float(conv_dropout)) if conv_dropout > 0 else nn.Identity(),
+            ))
+            in_ch = nf
+        self.blocks = nn.ModuleList(blocks)
+        self.mhsa = nn.MultiheadAttention(nf, heads, dropout=float(conv_dropout), batch_first=True)
+        self.norm = nn.LayerNorm(nf)
+        self.attn_pool = nn.Sequential(nn.Linear(nf, max(8, nf // 2)), nn.Tanh(), nn.Linear(max(8, nf // 2), 1))
+        self.head = nn.Sequential(
+            nn.Dropout(float(fc_dropout)) if fc_dropout > 0 else nn.Identity(),
+            nn.Linear(nf, int(c_out)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = x
+        for blk in self.blocks:
+            out = blk(h)
+            h = out + h if out.shape == h.shape else out
+        seq = h.transpose(1, 2)
+        attn_out, _ = self.mhsa(seq, seq, seq, need_weights=False)
+        seq = self.norm(seq + attn_out)
+        w = torch.softmax(self.attn_pool(seq), dim=1)
+        return self.head((seq * w).sum(dim=1))
+
+
+class _TransformerGRUBackbone(nn.Module):
+    """TransformerEncoder + BiGRU hybrid (3rd place style)."""
+
+    def __init__(self, c_in: int, c_out: int, nf: int = 64, depth: int = 2,
+                 num_heads: int = 4, conv_dropout: float = 0.0, fc_dropout: float = 0.0,
+                 bidirectional: bool = True, act: str = "gelu"):
+        super().__init__()
+        heads = max(1, int(num_heads))
+        d_model = max(heads * 2, (max(8, int(nf)) // heads) * heads)
+        self.proj = nn.Conv1d(int(c_in), d_model, kernel_size=1)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=heads, dim_feedforward=d_model * 2,
+            dropout=float(conv_dropout), activation="gelu" if act != "relu" else "relu",
+            batch_first=True, norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=max(1, int(depth)))
+        self.gru = nn.GRU(d_model, d_model, num_layers=1, batch_first=True, bidirectional=bool(bidirectional))
+        out_d = d_model * (2 if bidirectional else 1)
+        self.head = nn.Sequential(
+            nn.Dropout(float(fc_dropout)) if fc_dropout > 0 else nn.Identity(),
+            nn.Linear(out_d, int(c_out)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        seq = self.proj(x).transpose(1, 2)
+        seq = self.encoder(seq)
+        seq, _ = self.gru(seq)
+        return self.head(seq.mean(dim=1))
+
+
+class _ModernBERTSeqBackbone(nn.Module):
+    """Pre-norm Transformer encoder with attention pooling (ModernBERT-style sensor encoder)."""
+
+    def __init__(self, c_in: int, c_out: int, nf: int = 64, depth: int = 3,
+                 num_heads: int = 4, conv_dropout: float = 0.0, fc_dropout: float = 0.0):
+        super().__init__()
+        heads = max(1, int(num_heads))
+        d_model = max(heads * 2, (max(8, int(nf)) // heads) * heads)
+        self.stem = nn.Sequential(nn.Conv1d(int(c_in), d_model, kernel_size=3, padding=1), nn.GELU())
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=heads, dim_feedforward=d_model * 3,
+            dropout=float(conv_dropout), activation="gelu", batch_first=True, norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=max(1, int(depth)))
+        self.norm = nn.LayerNorm(d_model)
+        self.pool = nn.Sequential(nn.Linear(d_model, 1))
+        self.head = nn.Sequential(
+            nn.Dropout(float(fc_dropout)) if fc_dropout > 0 else nn.Identity(),
+            nn.Linear(d_model, int(c_out)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        seq = self.stem(x).transpose(1, 2)
+        seq = self.norm(self.encoder(seq))
+        w = torch.softmax(self.pool(seq), dim=1)
+        return self.head((seq * w).sum(dim=1))
+
+
+class _Vision2DGridBackbone(nn.Module):
+    """2D-CNN over (B, 1, C_in, T) feature-time image grid (3rd place vision-backbone style)."""
+
+    def __init__(self, c_in: int, c_out: int, nf: int = 64, depth: int = 3,
+                 conv_dropout: float = 0.0, fc_dropout: float = 0.0, use_bn: bool = True, act: str = "gelu"):
+        super().__init__()
+        nf = max(8, int(nf))
+        layers: List[nn.Module] = []
+        in_ch = 1
+        for i in range(max(1, int(depth))):
+            out_ch = min(nf * (2 ** min(i, 2)), nf * 4)
+            layers.extend([
+                nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, bias=not use_bn),
+                nn.BatchNorm2d(out_ch) if use_bn else nn.Identity(),
+                _make_activation(act),
+                nn.Dropout2d(float(conv_dropout)) if conv_dropout > 0 else nn.Identity(),
+            ])
+            in_ch = out_ch
+        self.net = nn.Sequential(*layers)
+        self.head = nn.Sequential(
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Dropout(float(fc_dropout)) if fc_dropout > 0 else nn.Identity(),
+            nn.Linear(in_ch, int(c_out)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.net(x.unsqueeze(1)))
+
+
 def build_tsai_backbone(
     arch: str, c_in: int, c_out: int, seq_len: int, *,
     filters: int = 64, depth: int = 3, kernel_size: int = 7,
@@ -1915,6 +2221,39 @@ def build_tsai_backbone(
     if act_key not in _ACT_CLASSES:
         raise InvalidParams(f"activation must be one of {ACTIVATIONS}, got {activation!r}")
     act_cls = _ACT_CLASSES[act_key]
+
+    if arch == "se_resnet_bigru":
+        return _SEResNetBiRNNBackbone(
+            c_in, c_out, nf=nf, depth=depth, ks=ks,
+            conv_dropout=c_drop, fc_dropout=fc_drop, use_bn=bool(use_batchnorm),
+            act=activation, rnn_type="gru", bidirectional=bool(rnn_bidirectional),
+        )
+    if arch == "se_resnet_bilstm":
+        return _SEResNetBiRNNBackbone(
+            c_in, c_out, nf=nf, depth=depth, ks=ks,
+            conv_dropout=c_drop, fc_dropout=fc_drop, use_bn=bool(use_batchnorm),
+            act=activation, rnn_type="lstm", bidirectional=bool(rnn_bidirectional),
+        )
+    if arch == "coord_temp_cnn_mhsa":
+        return _CoordTempCNNMHSABackbone(
+            c_in, c_out, nf=nf, depth=depth, ks=ks, num_heads=num_heads,
+            conv_dropout=c_drop, fc_dropout=fc_drop, use_bn=bool(use_batchnorm), act=activation,
+        )
+    if arch == "transformer_gru":
+        return _TransformerGRUBackbone(
+            c_in, c_out, nf=nf, depth=depth, num_heads=num_heads,
+            conv_dropout=c_drop, fc_dropout=fc_drop, bidirectional=bool(rnn_bidirectional), act=activation,
+        )
+    if arch == "modernbert_seq":
+        return _ModernBERTSeqBackbone(
+            c_in, c_out, nf=nf, depth=depth, num_heads=num_heads,
+            conv_dropout=c_drop, fc_dropout=fc_drop,
+        )
+    if arch == "vision_2d_grid":
+        return _Vision2DGridBackbone(
+            c_in, c_out, nf=nf, depth=depth, conv_dropout=c_drop, fc_dropout=fc_drop,
+            use_bn=bool(use_batchnorm), act=activation,
+        )
 
     if arch == "Conv1d" or not TSAI_AVAILABLE:
         if arch != "Conv1d":
@@ -2022,6 +2361,77 @@ class ToFSpatialEncoder(nn.Module):
         return spatial
 
 
+class ToF3DSpatiotemporalEncoder(nn.Module):
+    """3-D spatiotemporal encoder over (B, 5, T, 8, 8) ToF grids + temporal diffs (Devin RNNet3d style)."""
+
+    def __init__(self, in_channels: int, spatial_filters: int = 32, spatial_kernel: int = 3,
+                 use_batchnorm: bool = True, activation: str = "gelu"):
+        super().__init__()
+        self.raw_pixels = int(np.prod(TOF_SHAPE))
+        if in_channels < self.raw_pixels:
+            raise ValueError(f"ToF3DSpatiotemporalEncoder requires >= {self.raw_pixels} channels")
+        self.extra_channels = int(in_channels) - self.raw_pixels
+        sf = max(4, int(spatial_filters))
+        k = max(1, int(spatial_kernel))
+        pad = k // 2
+        self.conv3d = nn.Sequential(
+            nn.Conv3d(TOF_SHAPE[0] * 2, sf, kernel_size=(3, k, k), padding=(1, pad, pad), bias=not use_batchnorm),
+            nn.BatchNorm3d(sf) if use_batchnorm else nn.Identity(),
+            _make_activation(activation),
+            nn.Conv3d(sf, sf, kernel_size=(3, k, k), padding=(1, pad, pad), bias=not use_batchnorm),
+            nn.BatchNorm3d(sf) if use_batchnorm else nn.Identity(),
+            _make_activation(activation),
+        )
+        self.out_channels = sf + self.extra_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, _ = x.shape
+        raw = x[:, :, :self.raw_pixels].contiguous().view(b, t, TOF_SHAPE[0], TOF_SHAPE[1], TOF_SHAPE[2])
+        raw_cthw = raw.permute(0, 2, 1, 3, 4)  # (B, 5, T, 8, 8)
+        diff = torch.zeros_like(raw_cthw)
+        if t > 1:
+            diff[:, :, 1:] = raw_cthw[:, :, 1:] - raw_cthw[:, :, :-1]
+        vol = torch.cat([raw_cthw, diff], dim=1)  # (B, 10, T, 8, 8)
+        h = self.conv3d(vol).mean(dim=(-2, -1)).transpose(1, 2)  # (B, T, sf)
+        if self.extra_channels > 0:
+            return torch.cat([h, x[:, :, self.raw_pixels:]], dim=-1)
+        return h
+
+
+class ToFRollingStatsEncoder(nn.Module):
+    """Multi-scale rolling mean and rolling std over ToF channels via 1D AvgPool."""
+
+    def __init__(self, in_channels: int, kernel_size: int = 5):
+        super().__init__()
+        self.k = max(3, int(kernel_size)) | 1
+        self.pool = nn.AvgPool1d(kernel_size=self.k, stride=1, padding=self.k // 2)
+        self.out_channels = int(in_channels) * 3
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xt = x.transpose(1, 2)
+        rmean = self.pool(xt)
+        rvar = (self.pool(xt * xt) - rmean * rmean).clamp_min(0.0)
+        rstd = torch.sqrt(rvar + 1e-6)
+        return torch.cat([x, rmean.transpose(1, 2), rstd.transpose(1, 2)], dim=-1)
+
+
+class ToFTabularStatsEncoder(nn.Module):
+    """Per-timestep gated linear projection over ToF summary statistics."""
+
+    def __init__(self, in_channels: int, spatial_filters: int = 32, activation: str = "gelu"):
+        super().__init__()
+        sf = max(8, int(spatial_filters))
+        self.proj = nn.Sequential(
+            nn.Linear(int(in_channels), sf),
+            nn.LayerNorm(sf),
+            _make_activation(activation),
+        )
+        self.out_channels = sf
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x)
+
+
 class TemporalAttentionPool(nn.Module):
     """Masked additive attention over timesteps ``(B, T, C) -> (B, out_dim)``."""
 
@@ -2073,24 +2483,30 @@ class ModalityBranch(nn.Module):
     ):
         super().__init__()
         self.name = name
-        self.spatial: Optional[ToFSpatialEncoder] = None
+        self.spatial: Optional[nn.Module] = None
         eff_channels = int(in_channels)
-        use_spatial = (
-            name == "tof"
-            and tof_spatial_mode in {"auto", "conv2d"}
-            and in_channels >= int(np.prod(TOF_SHAPE))
-            and (tof_spatial_mode == "conv2d" or in_channels >= int(np.prod(TOF_SHAPE)))
-        )
-        if name == "tof" and tof_spatial_mode == "conv2d" and in_channels < int(np.prod(TOF_SHAPE)):
-            # Graceful fallback when raw ToF pixels were not extracted
-            use_spatial = False
-        if use_spatial:
-            self.spatial = ToFSpatialEncoder(
-                in_channels, spatial_filters=tof_spatial_filters,
-                spatial_kernel=tof_spatial_kernel, use_batchnorm=use_batchnorm,
-                activation=activation,
-            )
-            eff_channels = self.spatial.out_channels
+        raw_px = int(np.prod(TOF_SHAPE))
+        if name == "tof":
+            if tof_spatial_mode in {"auto", "conv2d", "2d_cnn"} and in_channels >= raw_px:
+                self.spatial = ToFSpatialEncoder(
+                    in_channels, spatial_filters=tof_spatial_filters,
+                    spatial_kernel=tof_spatial_kernel, use_batchnorm=use_batchnorm,
+                    activation=activation,
+                )
+                eff_channels = self.spatial.out_channels
+            elif tof_spatial_mode == "3d_spatiotemporal" and in_channels >= raw_px:
+                self.spatial = ToF3DSpatiotemporalEncoder(
+                    in_channels, spatial_filters=tof_spatial_filters,
+                    spatial_kernel=tof_spatial_kernel, use_batchnorm=use_batchnorm,
+                    activation=activation,
+                )
+                eff_channels = self.spatial.out_channels
+            elif tof_spatial_mode == "rolling_stats":
+                self.spatial = ToFRollingStatsEncoder(in_channels, kernel_size=max(3, int(tof_spatial_kernel)))
+                eff_channels = self.spatial.out_channels
+            elif tof_spatial_mode == "tabular_stats":
+                self.spatial = ToFTabularStatsEncoder(in_channels, spatial_filters=tof_spatial_filters, activation=activation)
+                eff_channels = self.spatial.out_channels
 
         self.backbone = build_tsai_backbone(
             arch, eff_channels, out_dim, seq_len,
@@ -2203,7 +2619,7 @@ class MultiBranchTSAINet(nn.Module):
         n_tokens = n_temporal + (1 if has_static else 0)
         concat_dim = n_temporal * b_units + self.static_out_dim + 3
 
-        if self.fusion_type == "attention":
+        if self.fusion_type in {"attention", "cross_attention"}:
             heads = max(1, int(attention_heads))
             while f_units % heads != 0 and heads > 1:
                 heads -= 1
@@ -2290,7 +2706,7 @@ class MultiBranchTSAINet(nn.Module):
                 parts.append(static_emb)
             parts.append(pres_float)
             fused = self.fusion_proj(torch.cat(parts, dim=-1))
-        elif self.fusion_type == "attention":
+        elif self.fusion_type in {"attention", "cross_attention"}:
             tokens = [self.token_projs[n](embs[n]) for n in self.branch_order]
             token_present = list(pres_flags)
             if static_emb is not None:
@@ -2298,15 +2714,19 @@ class MultiBranchTSAINet(nn.Module):
                 token_present.append(torch.ones_like(pres_flags[0], dtype=torch.bool))
             seq = torch.stack(tokens, dim=1) + self.modality_emb
             pad_mask = ~torch.stack(token_present, dim=1)
-            # Ensure at least the first token is unmasked per row to avoid NaN softmax
             all_masked = pad_mask.all(dim=1)
             if all_masked.any():
                 pad_mask = pad_mask.clone()
                 pad_mask[all_masked, 0] = False
-            attn_out, _ = self.cross_attn(seq, seq, seq, key_padding_mask=pad_mask, need_weights=False)
-            seq = self.fusion_norm(seq + attn_out)
-            valid_tok = (~pad_mask).unsqueeze(-1).to(seq.dtype)
-            pooled = (seq * valid_tok).sum(dim=1) / valid_tok.sum(dim=1).clamp_min(1.0)
+            if self.fusion_type == "cross_attention" and seq.shape[1] > 1:
+                q_tok = seq[:, :1, :]
+                attn_out, _ = self.cross_attn(q_tok, seq, seq, key_padding_mask=pad_mask, need_weights=False)
+                pooled = self.fusion_norm(q_tok + attn_out).squeeze(1)
+            else:
+                attn_out, _ = self.cross_attn(seq, seq, seq, key_padding_mask=pad_mask, need_weights=False)
+                seq = self.fusion_norm(seq + attn_out)
+                valid_tok = (~pad_mask).unsqueeze(-1).to(seq.dtype)
+                pooled = (seq * valid_tok).sum(dim=1) / valid_tok.sum(dim=1).clamp_min(1.0)
             fused = self.fusion_proj(torch.cat([pooled, pres_float], dim=-1))
         else:  # gated
             raw_parts = [embs[n] for n in self.branch_order]
@@ -2332,6 +2752,73 @@ class MultiBranchTSAINet(nn.Module):
     ) -> torch.Tensor:
         _, fused = self.encode_with_branches(branches, masks, present, static)
         return self.classifier(fused)
+
+
+class MuonWithAuxAdam(torch.optim.Optimizer):
+    """Hybrid Muon (Newton-Schulz orthogonalized SGD for 2D+ weights) + AdamW for 1D/biases."""
+
+    def __init__(self, params, lr: float = 1e-3, weight_decay: float = 0.0, momentum: float = 0.95,
+                 ns_steps: int = 5, betas: Tuple[float, float] = (0.9, 0.999), eps: float = 1e-8):
+        defaults = dict(lr=lr, weight_decay=weight_decay, momentum=momentum, ns_steps=ns_steps, betas=betas, eps=eps)
+        super().__init__(params, defaults)
+
+    @staticmethod
+    def _newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
+        a, b, c = (3.4445, -4.7750, 2.0315)
+        X = G.float()
+        if X.shape[0] > X.shape[1]:
+            X = X.T
+            transposed = True
+        else:
+            transposed = False
+        X = X / (X.norm() + eps)
+        for _ in range(steps):
+            A = X @ X.T
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
+        return X.T if transposed else X
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            wd = float(group["weight_decay"])
+            mom = float(group["momentum"])
+            ns_steps = int(group["ns_steps"])
+            beta1, beta2 = group["betas"]
+            eps = float(group["eps"])
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+                state = self.state[p]
+                if p.ndim >= 2 and min(p.shape[0], int(np.prod(p.shape[1:]))) >= 2:
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(g)
+                    buf = state["momentum_buffer"]
+                    buf.mul_(mom).add_(g)
+                    g2d = buf.reshape(buf.shape[0], -1)
+                    upd = self._newton_schulz5(g2d, steps=ns_steps).reshape_as(buf)
+                    scale = max(1.0, g2d.shape[0] / max(1.0, g2d.shape[1])) ** 0.5
+                    p.add_(upd.to(p.dtype), alpha=-lr * scale)
+                else:
+                    if "exp_avg" not in state:
+                        state["step"] = 0
+                        state["exp_avg"] = torch.zeros_like(g)
+                        state["exp_avg_sq"] = torch.zeros_like(g)
+                    state["step"] += 1
+                    m, v = state["exp_avg"], state["exp_avg_sq"]
+                    m.mul_(beta1).add_(g, alpha=1.0 - beta1)
+                    v.mul_(beta2).addcmul_(g, g, value=1.0 - beta2)
+                    bc1 = 1.0 - beta1 ** state["step"]
+                    bc2 = 1.0 - beta2 ** state["step"]
+                    step_size = lr / bc1
+                    denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+                    p.addcdiv_(m, denom, value=-step_size)
+        return loss
 
 
 class FocalLoss(nn.Module):
@@ -2450,6 +2937,11 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         validation_group_column: Optional[str] = None,
         sequence_aggregation: str = "mean_proba",
         primary_target: str = "bfrb",
+        target_mode: str = "gesture",
+        use_phase_mask_head: bool = False,
+        use_ema: bool = False,
+        tta_mode: str = "none",
+        max_candidate_seconds: Optional[float] = None,
         # --- pretraining & masked-signal SSL (0 / 'none' = disabled) ---
         pretraining_mode: str = "none",
         pretraining_source: str = "all",
@@ -2544,6 +3036,11 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.validation_group_column = validation_group_column
         self.sequence_aggregation = sequence_aggregation
         self.primary_target = primary_target
+        self.target_mode = target_mode
+        self.use_phase_mask_head = use_phase_mask_head
+        self.use_ema = use_ema
+        self.tta_mode = tta_mode
+        self.max_candidate_seconds = max_candidate_seconds
         self.pretraining_mode = pretraining_mode
         self.pretraining_source = pretraining_source
         self.pretraining_label_column = pretraining_label_column
@@ -2624,6 +3121,12 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             raise InvalidParams(f"lr_scheduler_type must be one of {LR_SCHEDULERS}")
         if self.sequence_aggregation not in SEQUENCE_AGGREGATIONS:
             raise InvalidParams(f"sequence_aggregation must be one of {SEQUENCE_AGGREGATIONS}")
+        if self.target_mode not in TARGET_MODES:
+            raise InvalidParams(f"target_mode must be one of {TARGET_MODES}, got {self.target_mode!r}")
+        if self.tta_mode not in TTA_MODES:
+            raise InvalidParams(f"tta_mode must be one of {TTA_MODES}, got {self.tta_mode!r}")
+        if self.max_candidate_seconds is not None and float(self.max_candidate_seconds) <= 0:
+            raise InvalidParams("max_candidate_seconds must be None or > 0")
         if self.class_weight_mode not in {None, "none", "balanced"}:
             raise InvalidParams("class_weight_mode must be None, 'none', or 'balanced'")
         if int(self.epochs) < 1 or int(self.batch_size) < 1:
@@ -2788,6 +3291,13 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
     def _fit_impl(self, X: pd.DataFrame, y: Any):
         self.validate()
+        t_start = time.monotonic()
+        budget = float(self.max_candidate_seconds) if self.max_candidate_seconds is not None else None
+
+        def _check_budget(stage: str):
+            if budget is not None and (time.monotonic() - t_start) > budget:
+                raise TimeoutError(f"Candidate exceeded max_candidate_seconds={budget:.1f}s during {stage}")
+
         seed = int(self.random_state or 42)
         rng = np.random.default_rng(seed)
         torch.manual_seed(seed)
@@ -2804,8 +3314,33 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         if n_classes < 2:
             raise InvalidParams("Training partition must contain at least 2 distinct target classes")
 
+        # Optional composite target (gesture x orientation) marginalized back to primary classes at inference
+        self._composite_to_primary_ = None
+        train_le = self.le_
+        y_fit_train_seq, y_val_train_seq = y_fit_seq, y_val_seq
+        if self.target_mode == "composite_gesture_orient_phase" and isinstance(y, pd.DataFrame) and "orientation" in y.columns:
+            seq_col = self.extractor_.sequence_col
+            if seq_col in y.columns:
+                orient_map = y.groupby(y[seq_col].astype(str), sort=False)["orientation"].first().astype(str)
+            elif len(y) == len(X):
+                orient_map = pd.Series(y["orientation"].astype(str).to_numpy(), index=X[seq_col].astype(str)).groupby(level=0, sort=False).first()
+            else:
+                orient_map = None
+            if orient_map is not None:
+                comp_fit = y_fit_seq.astype(str) + "||" + y_fit_seq.index.map(orient_map).fillna("unk").astype(str)
+                comp_val = y_val_seq.astype(str) + "||" + y_val_seq.index.map(orient_map).fillna("unk").astype(str) if len(y_val_seq) else y_val_seq
+                comp_all = pd.concat([comp_fit, comp_val], axis=0)
+                if comp_all.nunique() > n_classes:
+                    train_le = LabelEncoder().fit(comp_all)
+                    y_fit_train_seq, y_val_train_seq = comp_fit, comp_val
+                    prim_idx = [int(self.le_.transform([c.split("||", 1)[0]])[0]) for c in train_le.classes_]
+                    self._composite_to_primary_ = np.asarray(prim_idx, dtype=np.int64)
+        n_train_classes = len(train_le.classes_)
+
         raw_fit = self.extractor_.raw_chunks(X_fit)
+        _check_budget("raw_chunks")
         feat_fit = self.extractor_.featurize(raw_fit)
+        _check_budget("featurize")
         self.extractor_.fit_scalers(feat_fit)
         train_chunks = self.extractor_.scale(feat_fit)
 
@@ -2840,11 +3375,11 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
         val_chunks = self.extractor_.transform_chunks(X_val) if len(X_val) else None
 
-        y_train_win = self.le_.transform(
-            pd.Series(train_chunks["sequence_ids"].astype(str)).map(y_fit_seq).to_numpy()
+        y_train_win = train_le.transform(
+            pd.Series(train_chunks["sequence_ids"].astype(str)).map(y_fit_train_seq).to_numpy()
         )
         y_val_win = (
-            self.le_.transform(pd.Series(val_chunks["sequence_ids"].astype(str)).map(y_val_seq).to_numpy())
+            train_le.transform(pd.Series(val_chunks["sequence_ids"].astype(str)).map(y_val_train_seq).to_numpy())
             if val_chunks is not None and len(val_chunks["sequence_ids"]) else None
         )
 
@@ -2857,12 +3392,16 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.static_dim_ = static_dim
         self.device_ = self._resolve_device()
 
-        self.model_ = self._build_net(branch_specs, static_dim, n_classes)
+        self.model_ = self._build_net(branch_specs, static_dim, n_train_classes)
+        phase_head: Optional[nn.Module] = None
+        if self.use_phase_mask_head:
+            f_dim = int(self.fusion_units)
+            phase_head = nn.Linear(max(8, f_dim), 1).to(self.device_)
 
         class_weights_t: Optional[torch.Tensor] = None
         if self.class_weight_mode == "balanced":
-            counts = np.bincount(y_train_win, minlength=n_classes).astype(np.float64)
-            weights = np.where(counts > 0, len(y_train_win) / (n_classes * np.maximum(counts, 1.0)), 1.0)
+            counts = np.bincount(y_train_win, minlength=n_train_classes).astype(np.float64)
+            weights = np.where(counts > 0, len(y_train_win) / (n_train_classes * np.maximum(counts, 1.0)), 1.0)
             class_weights_t = torch.tensor(weights, dtype=torch.float32, device=self.device_)
 
         if str(self.loss_name).lower() == "focal":
@@ -2883,17 +3422,22 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
         eff_lr = float(self.finetuning_learning_rate) if float(self.finetuning_learning_rate) > 0.0 else float(self.learning_rate)
         opt_name = str(self.optimizer_name).lower()
-        if opt_name == "adamw":
-            optimizer: torch.optim.Optimizer = torch.optim.AdamW(
-                self.model_.parameters(), lr=eff_lr, weight_decay=float(self.weight_decay),
+        opt_params = list(self.model_.parameters()) + (list(phase_head.parameters()) if phase_head is not None else [])
+        if opt_name == "muon_aux_adam":
+            optimizer: torch.optim.Optimizer = MuonWithAuxAdam(
+                opt_params, lr=eff_lr, weight_decay=float(self.weight_decay), momentum=0.95,
+            )
+        elif opt_name == "adamw":
+            optimizer = torch.optim.AdamW(
+                opt_params, lr=eff_lr, weight_decay=float(self.weight_decay),
             )
         elif opt_name == "adam":
             optimizer = torch.optim.Adam(
-                self.model_.parameters(), lr=eff_lr, weight_decay=float(self.weight_decay),
+                opt_params, lr=eff_lr, weight_decay=float(self.weight_decay),
             )
         else:
             optimizer = torch.optim.SGD(
-                self.model_.parameters(), lr=eff_lr,
+                opt_params, lr=eff_lr,
                 momentum=float(self.momentum), weight_decay=float(self.weight_decay),
             )
 
@@ -2929,8 +3473,21 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             if f"present_{name}" in train_chunks["static_names"]
         }
 
+        ema_state: Optional[Dict[str, torch.Tensor]] = (
+            {k: v.detach().clone() for k, v in self.model_.state_dict().items()}
+            if self.use_ema else None
+        )
+        mixup_mode = str(getattr(self.augmentor_, "mixup_mode", "none") or "none").lower()
+        mixup_alpha = float(getattr(self.augmentor_, "mixup_alpha", 0.2) or 0.2)
+        win_starts_arr = np.asarray(train_chunks.get("window_starts_s", np.zeros(n_samples)), dtype=np.float32)
+        seq_durs_arr = np.maximum(np.asarray(train_chunks.get("sequence_durations_s", np.ones(n_samples)), dtype=np.float32), 1e-6)
+        win_phase_target = np.clip(win_starts_arr / seq_durs_arr, 0.0, 1.0)
+
         for epoch in range(1, total_epochs + 1):
+            _check_budget(f"epoch_{epoch}")
             self.model_.train()
+            if phase_head is not None:
+                phase_head.train()
             if int(self.warmup_epochs) > 0 and epoch <= int(self.warmup_epochs) and sched_type != "onecycle":
                 warm_lr = eff_lr * (epoch / float(self.warmup_epochs))
                 for pg in optimizer.param_groups:
@@ -2952,12 +3509,48 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 b_y = torch.as_tensor(y_train_win[idx], dtype=torch.long, device=self.device_)
 
                 optimizer.zero_grad(set_to_none=True)
-                logits = self.model_(b_branches, b_masks, b_present, b_static)
-                loss = criterion(logits, b_y)
+                lam = 1.0
+                b_y2 = b_y
+                if mixup_mode in {"standard", "phase_matched"} and len(idx) >= 2 and mixup_alpha > 0:
+                    lam = float(rng.beta(mixup_alpha, mixup_alpha))
+                    if mixup_mode == "phase_matched":
+                        perm_np = np.arange(len(idx))
+                        y_np = y_train_win[idx]
+                        for cls_v in np.unique(y_np):
+                            pos_c = np.flatnonzero(y_np == cls_v)
+                            if len(pos_c) > 1:
+                                perm_np[pos_c] = rng.permutation(pos_c)
+                        perm = torch.as_tensor(perm_np, dtype=torch.long, device=self.device_)
+                    else:
+                        perm = torch.randperm(len(idx), device=self.device_)
+                    b_branches = {k: lam * v + (1.0 - lam) * v[perm] for k, v in b_branches.items()}
+                    b_static = lam * b_static + (1.0 - lam) * b_static[perm]
+                    b_y2 = b_y[perm]
+
+                if phase_head is not None:
+                    _, fused = self.model_.encode_with_branches(b_branches, b_masks, b_present, b_static)
+                    logits = self.model_.classifier(fused)
+                    p_pred = phase_head(fused).squeeze(-1)
+                    p_tgt = torch.as_tensor(win_phase_target[idx], dtype=torch.float32, device=self.device_)
+                    phase_loss = nn.functional.binary_cross_entropy_with_logits(p_pred, p_tgt)
+                else:
+                    logits = self.model_(b_branches, b_masks, b_present, b_static)
+                    phase_loss = None
+
+                loss = lam * criterion(logits, b_y) + (1.0 - lam) * criterion(logits, b_y2) if lam < 1.0 else criterion(logits, b_y)
+                if phase_loss is not None:
+                    loss = loss + 0.1 * phase_loss
                 loss.backward()
                 if self.gradient_clip_norm is not None and float(self.gradient_clip_norm) > 0:
-                    nn.utils.clip_grad_norm_(self.model_.parameters(), float(self.gradient_clip_norm))
+                    nn.utils.clip_grad_norm_(opt_params, float(self.gradient_clip_norm))
                 optimizer.step()
+                if ema_state is not None:
+                    with torch.no_grad():
+                        for k, v in self.model_.state_dict().items():
+                            if v.dtype.is_floating_point:
+                                ema_state[k].mul_(0.995).add_(v.detach(), alpha=0.005)
+                            else:
+                                ema_state[k].copy_(v.detach())
                 if sched_type == "onecycle" and scheduler is not None:
                     scheduler.step()
 
@@ -3006,6 +3599,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.epochs_run_ = len(self.history_["loss"])
         if self.restore_best_weights and best_state is not None:
             self.model_.load_state_dict({k: v.to(self.device_) for k, v in best_state.items()})
+        elif ema_state is not None:
+            self.model_.load_state_dict({k: v.to(self.device_) for k, v in ema_state.items()})
         self.model_.eval()
         return self
 
@@ -3079,7 +3674,23 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 idx = np.arange(start, min(n, start + bs))
                 b_branches, b_masks, b_present, b_static = self._slice_batch(chunks, idx)
                 logits = self.model_(b_branches, b_masks, b_present, b_static)
+                if self.tta_mode == "time_stretch_shift":
+                    # Average logits with small forward/backward circular time shifts
+                    l_fwd = self.model_(
+                        {k: torch.roll(v, shifts=max(1, v.shape[1] // 20), dims=1) for k, v in b_branches.items()},
+                        b_masks, b_present, b_static,
+                    )
+                    l_bwd = self.model_(
+                        {k: torch.roll(v, shifts=-max(1, v.shape[1] // 20), dims=1) for k, v in b_branches.items()},
+                        b_masks, b_present, b_static,
+                    )
+                    logits = (logits + l_fwd + l_bwd) / 3.0
                 probs = torch.softmax(logits, dim=-1).cpu().numpy()
+                if getattr(self, "_composite_to_primary_", None) is not None:
+                    marg = np.zeros((probs.shape[0], len(self.classes_)), dtype=np.float32)
+                    for c_idx, p_idx in enumerate(self._composite_to_primary_):
+                        marg[:, p_idx] += probs[:, c_idx]
+                    probs = marg
                 out.append(probs)
         return np.vstack(out).astype(np.float32)
 
@@ -3356,7 +3967,8 @@ AdvancedMultiBranchSequenceClassifier = MultiBranchTSAIClassifier
 # 6b. Multi-Model & Hierarchical Ensemble (2..5+ models, saved bundles or E2E)
 # ---------------------------------------------------------------------------
 
-ENSEMBLE_MODES = ("soft_vote", "stacking", "hierarchical")
+ENSEMBLE_MODES = ("soft_vote", "stacking", "hierarchical", "logit_blend", "modality_routed_logit_blend")
+POSTPROCESS_MODES = ("none", "hungarian_subject", "hungarian_composite")
 ENSEMBLE_WEIGHT_MODES = ("equal", "oof_opt", "fixed")
 
 DEFAULT_ENSEMBLE_MODEL_SPECS: Tuple[Dict[str, Any], ...] = (
@@ -3391,6 +4003,7 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
         n_models: int = 3,
         use_saved_bundles: bool = False,
         ensemble_mode: str = "hierarchical",
+        postprocess_mode: str = "none",
         model_weights_mode: str = "oof_opt",
         model_weights: Optional[Any] = None,
         binary_threshold: Any = "auto",
@@ -3415,6 +4028,7 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
         self.n_models = n_models
         self.use_saved_bundles = use_saved_bundles
         self.ensemble_mode = ensemble_mode
+        self.postprocess_mode = postprocess_mode
         self.model_weights_mode = model_weights_mode
         self.model_weights = model_weights
         self.binary_threshold = binary_threshold
@@ -3447,6 +4061,8 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
     def validate(self):
         if str(self.ensemble_mode) not in ENSEMBLE_MODES:
             raise InvalidParams(f"ensemble_mode must be one of {ENSEMBLE_MODES}, got {self.ensemble_mode!r}")
+        if str(self.postprocess_mode) not in POSTPROCESS_MODES:
+            raise InvalidParams(f"postprocess_mode must be one of {POSTPROCESS_MODES}, got {self.postprocess_mode!r}")
         if str(self.model_weights_mode) not in ENSEMBLE_WEIGHT_MODES:
             raise InvalidParams(f"model_weights_mode must be one of {ENSEMBLE_WEIGHT_MODES}")
         if int(self.n_models) < 2:
@@ -3679,6 +4295,21 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
             blended += row_w[:, j:j + 1] * mat
 
         mode = str(self.ensemble_mode)
+        if mode in {"logit_blend", "modality_routed_logit_blend"}:
+            from scipy.special import softmax as _sp_softmax
+            eff_w = row_w.copy()
+            if mode == "modality_routed_logit_blend" and any(self.is_imu_specialist_):
+                imu_only_rows = (~has_thm) & (~has_tof)
+                if imu_only_rows.any():
+                    imu_mask = np.asarray(self.is_imu_specialist_, dtype=np.float64)[None, :]
+                    routed = eff_w[imu_only_rows] * imu_mask
+                    r_sum = routed.sum(axis=1, keepdims=True)
+                    eff_w[imu_only_rows] = np.where(r_sum > 1e-12, routed / np.maximum(r_sum, 1e-12), eff_w[imu_only_rows])
+            logits = np.zeros_like(member_probas[0], dtype=np.float64)
+            for j, mat in enumerate(member_probas):
+                logits += eff_w[:, j:j + 1] * np.log(np.clip(mat, 1e-7, 1.0))
+            return _sp_softmax(logits, axis=1).astype(np.float32)
+
         if mode == "stacking" and getattr(self, "meta_clf_", None) is not None:
             feats = np.hstack(member_probas + [has_thm.astype(np.float64)[:, None], has_tof.astype(np.float64)[:, None]])
             meta_p = self.meta_clf_.predict_proba(feats)
@@ -3843,10 +4474,43 @@ class MultiBranchEnsemble(BaseSequenceClassifier):
         ]
         return self._combine_member_probas(member_probas, has_thm, has_tof)
 
+    def _apply_hungarian_postprocess(
+        self, proba: np.ndarray, X: pd.DataFrame, seq_order: pd.Index,
+    ) -> np.ndarray:
+        """Enforce per-subject (or subject x orientation) non-repeating gesture assignments via Hungarian matching."""
+        mode = str(self.postprocess_mode)
+        if mode == "none" or len(proba) == 0:
+            return proba.argmax(axis=1)
+        from scipy.optimize import linear_sum_assignment
+        preds = proba.argmax(axis=1).copy()
+        grp_col = self.validation_group_column or "subject"
+        if grp_col not in X.columns:
+            return preds
+        seq_str = X[self.sequence_col].astype(str)
+        subj_map = X.groupby(seq_str, sort=False)[grp_col].first().reindex(seq_order).astype(str)
+        if mode == "hungarian_composite" and "orientation" in X.columns:
+            orient_map = X.groupby(seq_str, sort=False)["orientation"].first().reindex(seq_order).astype(str)
+            group_keys = subj_map + "||" + orient_map
+        else:
+            group_keys = subj_map
+        n_classes = proba.shape[1]
+        for _, pos in pd.Series(group_keys.to_numpy()).groupby(group_keys.to_numpy(), sort=False).groups.items():
+            idx = np.asarray(list(pos), dtype=int)
+            if len(idx) < 2:
+                continue
+            sub_p = np.clip(proba[idx], 1e-9, 1.0)
+            # Tile columns if a subject has more sequences than classes so linear_sum_assignment covers every row
+            reps = int(math.ceil(len(idx) / max(1, n_classes)))
+            cost = -np.log(np.tile(sub_p, (1, reps)))
+            r_ind, c_ind = linear_sum_assignment(cost)
+            preds[idx[r_ind]] = c_ind % n_classes
+        return preds
+
     def predict(self, X: pd.DataFrame) -> pd.Series:
         seq_order = pd.Index(X[self.sequence_col].astype(str).unique(), name=self.sequence_col)
         proba = self.predict_proba(X)
-        labels = np.asarray(self.classes_)[proba.argmax(axis=1)]
+        pred_idx = self._apply_hungarian_postprocess(proba, X, seq_order)
+        labels = np.asarray(self.classes_)[pred_idx]
         return pd.Series(labels, index=seq_order, name=self.primary_target)
 
     def score(self, X: pd.DataFrame, y: Any, sample_weight=None) -> float:
@@ -5591,3 +6255,252 @@ def make_synthetic_cmi_df(
                     data[f"tof_{s}_v{p}"] = col_vals
             frames.append(pd.DataFrame(data))
     return pd.concat(frames, ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# 10. Tabular Multimodal Wrapper (shares MultiModalSequenceExtractor with GBDTs/RF)
+# ---------------------------------------------------------------------------
+
+class DeepLGBMClassifier(BaseEstimator, ClassifierMixin):
+    """Two-stage cascaded Deep LightGBM (Stage-1 deep trees -> OOF/proba + features -> Stage-2 deep trees)."""
+
+    def __init__(
+        self,
+        n_estimators: int = 1000,
+        learning_rate: float = 0.05,
+        num_leaves: int = 127,
+        max_depth: int = -1,
+        min_child_samples: int = 10,
+        subsample: float = 1.0,
+        colsample_bytree: float = 1.0,
+        reg_alpha: float = 0.0,
+        reg_lambda: float = 0.0,
+        n_jobs: int = -1,
+        random_state: int = 42,
+    ):
+        self.n_estimators = n_estimators
+        self.learning_rate = learning_rate
+        self.num_leaves = num_leaves
+        self.max_depth = max_depth
+        self.min_child_samples = min_child_samples
+        self.subsample = subsample
+        self.colsample_bytree = colsample_bytree
+        self.reg_alpha = reg_alpha
+        self.reg_lambda = reg_lambda
+        self.n_jobs = n_jobs
+        self.random_state = random_state
+
+    def _make_lgbm(self, n_est: int, seed_offset: int = 0):
+        from lightgbm import LGBMClassifier
+        return LGBMClassifier(
+            n_estimators=max(10, int(n_est)),
+            learning_rate=float(self.learning_rate),
+            num_leaves=max(7, int(self.num_leaves)),
+            max_depth=int(self.max_depth),
+            min_child_samples=max(1, int(self.min_child_samples)),
+            subsample=float(self.subsample),
+            colsample_bytree=float(self.colsample_bytree),
+            reg_alpha=float(self.reg_alpha),
+            reg_lambda=float(self.reg_lambda),
+            n_jobs=int(self.n_jobs),
+            random_state=int(self.random_state or 42) + seed_offset,
+            verbosity=-1,
+        )
+
+    def fit(self, X, y):
+        X_arr = np.asarray(X, dtype=np.float32)
+        y_arr = np.asarray(y)
+        self.classes_ = np.unique(y_arr)
+        n_est1 = max(50, int(self.n_estimators) // 2)
+        n_est2 = max(50, int(self.n_estimators) - n_est1)
+        self.stage1_ = self._make_lgbm(n_est1, seed_offset=0)
+        self.stage1_.fit(X_arr, y_arr)
+        p1 = self.stage1_.predict_proba(X_arr)
+        X_aug = np.hstack([X_arr, p1.astype(np.float32)])
+        self.stage2_ = self._make_lgbm(n_est2, seed_offset=101)
+        self.stage2_.fit(X_aug, y_arr)
+        return self
+
+    def predict_proba(self, X):
+        X_arr = np.asarray(X, dtype=np.float32)
+        p1 = self.stage1_.predict_proba(X_arr)
+        X_aug = np.hstack([X_arr, p1.astype(np.float32)])
+        return self.stage2_.predict_proba(X_aug)
+
+    def predict(self, X):
+        proba = self.predict_proba(X)
+        return self.classes_[np.argmax(proba, axis=1)]
+
+
+class TabularMultiModalClassifier(BaseSequenceClassifier):
+    """Sequence-level tabular classifier sharing ``MultiModalSequenceExtractor`` with ``multibranch.ipynb``.
+
+    Aggregates per-window branch tensors (mean, std, min, max, last) + static features into
+    a single feature row per sequence, then fits any sklearn/LightGBM/XGBoost/CatBoost/DeepLGBM
+    estimator with optional wall-clock ``max_candidate_seconds`` timeout enforcement.
+    """
+
+    def __init__(
+        self,
+        extractor: Optional[MultiModalSequenceExtractor] = None,
+        augmentor: Optional[TSAugmentor] = None,
+        estimator: Optional[Any] = None,
+        primary_target: str = "bfrb",
+        max_candidate_seconds: Optional[float] = 300.0,
+        invalid_candidate_policy: str = "penalize",
+        invalid_candidate_score: float = -1.0,
+        random_state: int = 42,
+    ):
+        self.extractor = extractor
+        self.augmentor = augmentor
+        self.estimator = estimator
+        self.primary_target = primary_target
+        self.max_candidate_seconds = max_candidate_seconds
+        self.invalid_candidate_policy = invalid_candidate_policy
+        self.invalid_candidate_score = invalid_candidate_score
+        self.random_state = random_state
+
+    def get_params(self, deep: bool = True) -> Dict[str, Any]:
+        params = super().get_params(deep=deep)
+        if deep:
+            if self.extractor is None:
+                ext = MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions())
+                params.update({f"extractor__{k}": v for k, v in ext.get_params(deep=True).items()})
+            if self.augmentor is None:
+                aug = TSAugmentor()
+                params.update({f"augmentor__{k}": v for k, v in aug.get_params(deep=True).items()})
+        return params
+
+    def set_params(self, **params):
+        params = dict(params)
+        if any(k.startswith("extractor__") for k in params) and params.get("extractor", self.extractor) is None:
+            params["extractor"] = MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions())
+        if any(k.startswith("augmentor__") for k in params) and params.get("augmentor", self.augmentor) is None:
+            params["augmentor"] = TSAugmentor()
+        for key, val in list(params.items()):
+            if isinstance(val, str) and (val.startswith("[") or val.startswith("{") or val.startswith("(")):
+                params[key] = _structured(val)
+        return super().set_params(**params)
+
+    @staticmethod
+    def _chunks_to_sequence_matrix(chunks: Mapping[str, Any], seq_order: Sequence[str]) -> np.ndarray:
+        """Collapse per-window branch tensors and static features into (n_sequences, n_features)."""
+        seq_ids = pd.Series(chunks["sequence_ids"].astype(str))
+        groups = seq_ids.groupby(seq_ids, sort=False).indices
+        branch_names = sorted(chunks["branches"].keys())
+        win_feats: List[np.ndarray] = []
+        for b_name in branch_names:
+            arr = chunks["branches"][b_name]  # (W, T, C)
+            if arr.shape[2] == 0:
+                continue
+            win_feats.extend([
+                arr.mean(axis=1),
+                arr.std(axis=1),
+                arr.min(axis=1),
+                arr.max(axis=1),
+                arr[:, -1, :],
+            ])
+        if chunks["static"].shape[1] > 0:
+            win_feats.append(chunks["static"])
+        if not win_feats:
+            return np.zeros((len(seq_order), 1), dtype=np.float32)
+        W_mat = np.nan_to_num(np.hstack(win_feats), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        n_feat = W_mat.shape[1]
+        out = np.zeros((len(seq_order), n_feat * 2), dtype=np.float32)
+        for i, sid in enumerate(seq_order):
+            pos = groups.get(str(sid))
+            if pos is None or len(pos) == 0:
+                continue
+            sub = W_mat[pos]
+            out[i, :n_feat] = sub.mean(axis=0)
+            out[i, n_feat:] = sub.std(axis=0) if len(sub) > 1 else 0.0
+        return out
+
+    def fit(self, X: pd.DataFrame, y: Any):
+        self.fit_failed_ = False
+        self.fit_error_ = None
+        t0 = time.monotonic()
+        budget = float(self.max_candidate_seconds) if self.max_candidate_seconds is not None else None
+        try:
+            ext = clone(self.extractor) if self.extractor is not None else MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions())
+            if ext.signal_descriptors is None:
+                ext.signal_descriptors = SignalDescriptorOptions()
+            ext.validate()
+            self.extractor_ = ext
+            seq_col = ext.sequence_col
+            seq_order = pd.Index(X[seq_col].astype(str).unique(), name=seq_col)
+            helper = MultiBranchTSAIClassifier(extractor=ext, primary_target=self.primary_target)
+            labels, _ = helper._extract_sequence_labels(X, y)
+            labels = labels.reindex(seq_order)
+            self.le_ = LabelEncoder().fit(labels.to_numpy())
+            self.classes_ = self.le_.classes_
+            if len(self.classes_) < 2:
+                raise InvalidParams("Need >= 2 classes")
+
+            raw = ext.raw_chunks(X)
+            if budget is not None and (time.monotonic() - t0) > budget:
+                raise TimeoutError(f"Exceeded max_candidate_seconds={budget:.1f}s during raw_chunks")
+            feat = ext.featurize(raw)
+            if budget is not None and (time.monotonic() - t0) > budget:
+                raise TimeoutError(f"Exceeded max_candidate_seconds={budget:.1f}s during featurize")
+            ext.fit_scalers(feat)
+            scaled = ext.scale(feat)
+            X_tab = self._chunks_to_sequence_matrix(scaled, seq_order)
+            y_enc = self.le_.transform(labels.to_numpy())
+
+            est = clone(self.estimator)
+            if budget is not None:
+                rem = budget - (time.monotonic() - t0)
+                if rem <= 1.0:
+                    raise TimeoutError(f"Exceeded max_candidate_seconds={budget:.1f}s before estimator fit")
+                from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
+                with ThreadPoolExecutor(max_workers=1) as ex:
+                    fut = ex.submit(est.fit, X_tab, y_enc)
+                    try:
+                        fut.result(timeout=rem)
+                    except _FutTimeout as exc:
+                        raise TimeoutError(f"Estimator fit exceeded max_candidate_seconds={budget:.1f}s") from exc
+            else:
+                est.fit(X_tab, y_enc)
+            self.estimator_ = est
+            return self
+        except Exception as exc:
+            if self.invalid_candidate_policy == "raise":
+                raise
+            self.fit_failed_ = True
+            self.fit_error_ = f"{type(exc).__name__}: {exc}"
+            warnings.warn(f"Tabular candidate skipped: {self.fit_error_}", RuntimeWarning)
+            return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        if getattr(self, "fit_failed_", False) or not hasattr(self, "estimator_"):
+            raise RuntimeError(f"Model not fitted: {getattr(self, 'fit_error_', 'unfitted')}")
+        seq_col = self.extractor_.sequence_col
+        seq_order = pd.Index(X[seq_col].astype(str).unique(), name=seq_col)
+        chunks = self.extractor_.transform_chunks(X)
+        X_tab = self._chunks_to_sequence_matrix(chunks, seq_order)
+        return np.asarray(self.estimator_.predict_proba(X_tab), dtype=np.float32)
+
+    def predict(self, X: pd.DataFrame) -> pd.Series:
+        seq_col = self.extractor_.sequence_col
+        seq_order = pd.Index(X[seq_col].astype(str).unique(), name=seq_col)
+        proba = self.predict_proba(X)
+        labels = self.le_.inverse_transform(proba.argmax(axis=1))
+        return pd.Series(labels, index=seq_order, name=self.primary_target)
+
+    def score(self, X: pd.DataFrame, y: Any, sample_weight=None) -> float:
+        if getattr(self, "fit_failed_", False):
+            return float(self.invalid_candidate_score)
+        try:
+            preds = self.predict(X)
+            helper = MultiBranchTSAIClassifier(extractor=self.extractor_, primary_target=self.primary_target)
+            labels, _ = helper._extract_sequence_labels(X, y)
+            labels = labels.reindex(preds.index)
+            if self.primary_target == "bfrb":
+                return float(competition_score(labels, preds)["competition_score"])
+            return float(f1_score(labels, preds, average="macro", zero_division=0))
+        except Exception as exc:
+            if self.invalid_candidate_policy == "raise":
+                raise
+            warnings.warn(f"Tabular scoring failed: {exc}", RuntimeWarning)
+            return float(self.invalid_candidate_score)
