@@ -38,6 +38,112 @@ import torch
 from torch import nn
 
 # ---------------------------------------------------------------------------
+# Speed layer (23 Dec 2026, Keith points 1,2,3,5,6,9,10,16,22 only)
+# 2/9: FP16 AMP on CUDA + cudnn autotune. Guarded: CPU/no-CUDA = plain FP32.
+# ---------------------------------------------------------------------------
+import contextlib as _contextlib
+import copy as _copy
+import threading as _threading
+
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = True  # point 9
+
+def _amp_enabled(device) -> bool:
+    return torch.cuda.is_available() and torch.device(device).type == "cuda"
+
+def _autocast(device):
+    """FP16 autocast on CUDA, no-op elsewhere (point 2). Loss stays FP32 via cast at call site."""
+    if _amp_enabled(device):
+        return torch.amp.autocast("cuda", dtype=torch.float16)
+    return _contextlib.nullcontext()
+
+def _grad_scaler(device):
+    if _amp_enabled(device):
+        return torch.amp.GradScaler("cuda", enabled=True)
+    return torch.amp.GradScaler("cuda", enabled=False)
+
+# Point 3: module-level caches (extractors are cloned per candidate, so an
+# instance cache would never hit). Keyed by data fingerprint + extractor
+# settings; values deep-copied in/out so downstream mutation cannot poison.
+_SPEED_CACHE: Dict[str, Any] = {}
+_SPEED_CACHE_LOCK = _threading.Lock()
+SPEED_CACHE_STATS = {"raw_hit": 0, "raw_miss": 0, "feat_hit": 0, "feat_miss": 0}
+CACHE_VERSION = "speed-v1-2026-12-23"  # bump invalidates all cache keys
+
+def _stable_repr(obj: Any) -> str:
+    if isinstance(obj, Mapping):
+        return "{" + ",".join(f"{k!r}:{_stable_repr(obj[k])}" for k in sorted(obj, key=str)) + "}"
+    if isinstance(obj, (list, tuple)):
+        return "(" + ",".join(_stable_repr(v) for v in obj) + ")"
+    if isinstance(obj, np.ndarray):
+        return f"ndarray{obj.shape}{obj.dtype}:{hashlib.sha256(np.ascontiguousarray(obj).tobytes()).hexdigest()}"
+    return repr(obj)
+
+def _frame_fingerprint(X: pd.DataFrame) -> str:
+    h = hashlib.sha256()
+    h.update(str(list(X.columns)).encode()); h.update(str(X.shape).encode())
+    h.update(pd.util.hash_pandas_object(X, index=True).to_numpy().tobytes())
+    return h.hexdigest()
+
+def _chunks_fingerprint(chunks: Mapping[str, Any]) -> str:
+    h = hashlib.sha256()
+    h.update(np.asarray(chunks.get("sequence_ids", [])).astype(str).tobytes())
+    for group in ("branches", "masks"):
+        for k in sorted(chunks.get(group, {})):
+            arr = np.ascontiguousarray(chunks[group][k])
+            h.update(k.encode()); h.update(str(arr.shape).encode()); h.update(arr.tobytes())
+    if "present" in chunks:
+        h.update(np.ascontiguousarray(chunks["present"]).tobytes())
+    return h.hexdigest()
+
+def _copy_chunks(chunks: Dict[str, Any]) -> Dict[str, Any]:
+    out = {}
+    for k, v in chunks.items():
+        if k == "_staged":
+            continue
+        if isinstance(v, dict):
+            out[k] = {kk: (vv.copy() if isinstance(vv, np.ndarray) else _copy.deepcopy(vv)) for kk, vv in v.items()}
+        elif isinstance(v, np.ndarray):
+            out[k] = v.copy()
+        else:
+            out[k] = _copy.deepcopy(v)
+    return out
+
+def _cache_get(key: str, kind: str):
+    with _SPEED_CACHE_LOCK:
+        hit = key in _SPEED_CACHE
+        SPEED_CACHE_STATS[f"{kind}_{'hit' if hit else 'miss'}"] += 1
+        return _copy_chunks(_SPEED_CACHE[key]) if hit else None
+
+def _cache_put(key: str, value: Dict[str, Any]) -> None:
+    with _SPEED_CACHE_LOCK:
+        _SPEED_CACHE[key] = _copy_chunks(value)
+
+# Point 16: Bayes checkpoint write/read (atomic replace).
+def _write_bayes_checkpoint(path: str, payload: Mapping[str, Any]) -> None:
+    p = Path(path); p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    def _json_default(o):
+        if isinstance(o, np.integer):
+            return int(o)
+        if isinstance(o, np.floating):
+            return float(o)
+        if isinstance(o, np.bool_):
+            return bool(o)
+        if isinstance(o, np.ndarray):
+            return o.tolist()
+        return str(o)
+    tmp.write_text(json.dumps(payload, default=_json_default), encoding="utf-8")
+    tmp.replace(p)
+
+def _read_bayes_checkpoint(path: str) -> Optional[Dict[str, Any]]:
+    p = Path(path)
+    if not p.exists():
+        return None
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
 # 1. Unified Honeycomb Parent Foundation (from base_utils)
 # ---------------------------------------------------------------------------
 
@@ -773,6 +879,21 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         return out
 
     def raw_chunks(self, X: pd.DataFrame) -> Dict[str, Any]:
+        """Cached wrapper (point 3) around _raw_chunks_impl."""
+        params = {k: v for k, v in self.get_params(deep=True).items()
+                  if not (k.startswith(("static", "signal_descriptors", "tsfel", "tsfresh"))
+                          or k.endswith("_features") or k in {
+                              "extra_feature_families", "scaling_mode", "descriptor_naming",
+                              "sequence_aggregation_features", "window_seconds_list", "static_clip"})}
+        key = "raw:" + hashlib.sha256((CACHE_VERSION + _frame_fingerprint(X) + _stable_repr(params)).encode()).hexdigest()
+        hit = _cache_get(key, "raw")
+        if hit is not None:
+            return hit
+        out = self._raw_chunks_impl(X)
+        _cache_put(key, out)
+        return out
+
+    def _raw_chunks_impl(self, X: pd.DataFrame) -> Dict[str, Any]:
         """Per-modality window tensors from raw rows (no static features, unscaled)."""
         self.validate()
         if self.sequence_col not in X:
@@ -1299,6 +1420,23 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         }
 
     def featurize(self, chunks: Dict[str, Any]) -> Dict[str, Any]:
+        """Cached wrapper (point 3): static backends tsfel/tsfresh/catch22 etc.
+        Key includes chunk content, all extractor settings and the expected
+        static column set (top-k narrowing), so hits are exact."""
+        expected = tuple(getattr(self, "static_names_", None) or ())
+        key = "feat:" + hashlib.sha256(
+            (CACHE_VERSION + _chunks_fingerprint(chunks) + _stable_repr(self.get_params(deep=True)) + repr(expected)).encode()
+        ).hexdigest()
+        hit = _cache_get(key, "feat")
+        if hit is not None:
+            if "feature_manifest" in hit:
+                self.feature_manifest_ = hit["feature_manifest"]
+            return hit
+        out = self._featurize_impl(chunks)
+        _cache_put(key, out)
+        return out
+
+    def _featurize_impl(self, chunks: Dict[str, Any]) -> Dict[str, Any]:
         """Attach static features (OSS backends + signal descriptors + registered families + presence flags)."""
         n = len(chunks["sequence_ids"])
         rates = chunks["rates"]
@@ -2472,6 +2610,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         invalid_candidate_policy: str = "penalize",
         invalid_candidate_score: float = -1.0,
         candidate_failure_log: Optional[str] = None,
+        max_candidate_seconds: Optional[float] = None,
         verbose: int = 0,
         random_state: int = 42,
         device: str = "auto",
@@ -2565,6 +2704,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.invalid_candidate_policy = invalid_candidate_policy
         self.invalid_candidate_score = invalid_candidate_score
         self.candidate_failure_log = candidate_failure_log
+        self.max_candidate_seconds = max_candidate_seconds
         self.verbose = verbose
         self.random_state = random_state
         self.device = device
@@ -2788,6 +2928,19 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
     def _fit_impl(self, X: pd.DataFrame, y: Any):
         self.validate()
+        t_start = time.monotonic()
+        budget = float(self.max_candidate_seconds) if self.max_candidate_seconds is not None else None
+
+        self.timed_out_ = False
+        def _budget_exceeded() -> bool:
+            return budget is not None and (time.monotonic() - t_start) > budget
+        def _check_budget(stage: str):
+            # Point 1: never raise on timeout. Extraction overrunning the cap
+            # still proceeds to train >=1 epoch, then breaks and scores the
+            # best epoch reached instead of error_score=-1.
+            if _budget_exceeded():
+                self.timed_out_ = True
+
         seed = int(self.random_state or 42)
         rng = np.random.default_rng(seed)
         torch.manual_seed(seed)
@@ -2804,6 +2957,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         if n_classes < 2:
             raise InvalidParams("Training partition must contain at least 2 distinct target classes")
 
+        _t_extract = time.monotonic()  # point 22
         raw_fit = self.extractor_.raw_chunks(X_fit)
         feat_fit = self.extractor_.featurize(raw_fit)
         self.extractor_.fit_scalers(feat_fit)
@@ -2839,6 +2993,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             train_chunks = _concat_chunk_dicts(replicas)
 
         val_chunks = self.extractor_.transform_chunks(X_val) if len(X_val) else None
+        self.extraction_seconds_ = time.monotonic() - _t_extract  # point 22
 
         y_train_win = self.le_.transform(
             pd.Series(train_chunks["sequence_ids"].astype(str)).map(y_fit_seq).to_numpy()
@@ -2859,6 +3014,15 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
         self.model_ = self._build_net(branch_specs, static_dim, n_classes)
 
+        # Point 5: pre-stage chunk tensors once (GPU if it fits, else pinned
+        # CPU + non_blocking). _slice_batch then indexes tensors, no per-batch
+        # numpy fancy-index/.copy()/synchronous H2D.
+        for _ch in (train_chunks, val_chunks):
+            if _ch is not None:
+                self._stage_chunks(_ch)
+        if "_staged" in train_chunks:
+            _yt = torch.as_tensor(np.ascontiguousarray(y_train_win), dtype=torch.long)
+            train_chunks["_staged"]["y"] = _yt.to(self.device_, non_blocking=True) if _amp_enabled(self.device_) else _yt
         class_weights_t: Optional[torch.Tensor] = None
         if self.class_weight_mode == "balanced":
             counts = np.bincount(y_train_win, minlength=n_classes).astype(np.float64)
@@ -2918,7 +3082,11 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 epochs=total_epochs, steps_per_epoch=steps_per_epoch,
             )
 
-        self.history_ = {"loss": [], "val_loss": [], "accuracy": [], "val_accuracy": []}
+        self.history_ = {"loss": [], "val_loss": [], "accuracy": [], "val_accuracy": [],
+                         "extract_seconds": [], "train_seconds": [], "val_seconds": []}  # point 22
+        scaler = _grad_scaler(self.device_)  # point 2
+        if torch.cuda.is_available():
+            torch.backends.cudnn.benchmark = True  # point 9
         best_val_loss = float("inf")
         best_state: Optional[Dict[str, torch.Tensor]] = None
         self.best_epoch_ = 1
@@ -2930,6 +3098,17 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         }
 
         for epoch in range(1, total_epochs + 1):
+            if epoch > 1 and budget is not None and (
+                    _budget_exceeded()
+                    or (time.monotonic() - t_start) + 1.1 * getattr(self, "_last_epoch_seconds_", 0.0) > budget):
+                # End-of-epoch estimate + 10% safety margin (DeepSeek): stop
+                # before starting an epoch that would overrun the cap.
+                self.timed_out_ = True
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"  [timeout] budget {budget:.0f}s hit before epoch {epoch}; "
+                          f"scoring best epoch {self.best_epoch_} (point 1)", flush=True)
+                break
+            _t_epoch = time.monotonic(); _t_epoch_pc = time.perf_counter()
             self.model_.train()
             if int(self.warmup_epochs) > 0 and epoch <= int(self.warmup_epochs) and sched_type != "onecycle":
                 warm_lr = eff_lr * (epoch / float(self.warmup_epochs))
@@ -2937,8 +3116,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     pg["lr"] = warm_lr
 
             order = rng.permutation(n_samples)
-            epoch_loss = 0.0
-            correct = 0
+            epoch_loss_t = torch.zeros((), dtype=torch.float32, device=self.device_)   # point 5: GPU accumulators
+            correct_t = torch.zeros((), dtype=torch.long, device=self.device_)
             total = 0
 
             for start in range(0, n_samples, batch_size):
@@ -2949,41 +3128,59 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 b_branches, b_masks, b_present, b_static = self._slice_batch(
                     train_chunks, idx, rng=rng, apply_sensor_drop=True, present_col_idx=present_col_idx,
                 )
-                b_y = torch.as_tensor(y_train_win[idx], dtype=torch.long, device=self.device_)
+                _staged_y = train_chunks.get("_staged", {}).get("y")
+                b_y = (_staged_y[torch.as_tensor(idx, device=_staged_y.device)]
+                       if _staged_y is not None else
+                       torch.as_tensor(y_train_win[idx], dtype=torch.long, device=self.device_))
 
                 optimizer.zero_grad(set_to_none=True)
-                logits = self.model_(b_branches, b_masks, b_present, b_static)
+                with _autocast(self.device_):  # point 2: FP16 forward
+                    logits = self.model_(b_branches, b_masks, b_present, b_static)
+                logits = logits.float()  # point 2: loss in FP32
                 loss = criterion(logits, b_y)
-                loss.backward()
+                scaler.scale(loss).backward()
                 if self.gradient_clip_norm is not None and float(self.gradient_clip_norm) > 0:
+                    scaler.unscale_(optimizer)
                     nn.utils.clip_grad_norm_(self.model_.parameters(), float(self.gradient_clip_norm))
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 if sched_type == "onecycle" and scheduler is not None:
                     scheduler.step()
 
                 bs = len(idx)
-                epoch_loss += float(loss.detach().cpu().item()) * bs
-                preds = logits.detach().argmax(dim=-1)
-                correct += int((preds == b_y).sum().cpu().item())
+                epoch_loss_t = epoch_loss_t + loss.detach() * bs  # point 5: no sync
+                correct_t = correct_t + (logits.detach().argmax(dim=-1) == b_y).sum()
                 total += bs
 
-            train_loss = epoch_loss / max(1, total)
-            train_acc = correct / max(1, total)
-
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(self.device_)  # timing boundary only
+            _train_seconds = time.perf_counter() - _t_epoch_pc  # point 22 (excl. val)
+            self._last_epoch_seconds_ = _train_seconds
+            train_loss = float(epoch_loss_t.item()) / max(1, total)  # once/epoch
+            train_acc = int(correct_t.item()) / max(1, total)
+            _t_val = time.monotonic(); _t_val_pc = time.perf_counter()
             if val_chunks is not None and y_val_win is not None and len(y_val_win):
                 val_loss, val_acc = self._evaluate_chunks(val_chunks, y_val_win, criterion)
             else:
                 val_loss, val_acc = train_loss, train_acc
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(self.device_)
+            _val_seconds = time.perf_counter() - _t_val_pc  # point 22
 
             self.history_["loss"].append(float(train_loss))
             self.history_["val_loss"].append(float(val_loss))
             self.history_["accuracy"].append(float(train_acc))
             self.history_["val_accuracy"].append(float(val_acc))
+            self.history_["extract_seconds"].append(float(getattr(self, "extraction_seconds_", 0.0)) if epoch == 1 else 0.0)
+            self.history_["train_seconds"].append(float(_train_seconds))
+            self.history_["val_seconds"].append(float(_val_seconds))
 
             if self.verbose and int(self.verbose) > 0:
                 print(
                     f"  [epoch {epoch}/{total_epochs}] loss={train_loss:.4f} acc={train_acc:.4f} | "
-                    f"val_loss={val_loss:.4f} val_acc={val_acc:.4f}",
+                    f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} | "
+                    f"t_extract={self.history_['extract_seconds'][-1]:.1f}s "
+                    f"t_train={_train_seconds:.1f}s t_val={_val_seconds:.1f}s",
                     flush=True,
                 )
 
@@ -2995,8 +3192,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             if val_loss < best_val_loss - 1e-6:
                 best_val_loss = val_loss
                 self.best_epoch_ = epoch
-                if self.restore_best_weights:
-                    best_state = {k: v.detach().cpu().clone() for k, v in self.model_.state_dict().items()}
+                best_state = {k: v.detach().cpu().clone() for k, v in self.model_.state_dict().items()}
                 patience_left = int(self.early_stopping_patience)
             elif int(self.early_stopping_patience) > 0:
                 patience_left -= 1
@@ -3004,16 +3200,63 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     break
 
         self.epochs_run_ = len(self.history_["loss"])
-        if self.restore_best_weights and best_state is not None:
+        if (self.restore_best_weights or getattr(self, "timed_out_", False)) and best_state is not None:
             self.model_.load_state_dict({k: v.to(self.device_) for k, v in best_state.items()})
         self.model_.eval()
         return self
+
+    def _stage_chunks(self, chunks: Dict[str, Any]) -> None:
+        """Point 5: convert chunk arrays to tensors once. GPU-resident when
+        CUDA (fallback pinned CPU on OOM), pinned CPU otherwise."""
+        def _t(arr, dtype):
+            t = torch.as_tensor(np.ascontiguousarray(arr), dtype=dtype)
+            if _amp_enabled(self.device_):
+                try:
+                    return t.to(self.device_, non_blocking=True)
+                except RuntimeError:
+                    return t.pin_memory()
+            return t
+        try:
+            chunks["_staged"] = {
+                "branches": {k: _t(v, torch.float32) for k, v in chunks["branches"].items()},
+                "masks": {k: _t(v, torch.bool) for k, v in chunks["masks"].items()},
+                "present": _t(chunks["present"], torch.bool),
+                "static": _t(chunks["static"], torch.float32),
+            }
+        except Exception:
+            chunks.pop("_staged", None)  # fall back to numpy path
 
     def _slice_batch(
         self, chunks: Mapping[str, Any], idx: np.ndarray, *,
         rng: Optional[np.random.Generator] = None, apply_sensor_drop: bool = False,
         present_col_idx: Optional[Mapping[str, int]] = None,
     ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+        staged = chunks.get("_staged") if isinstance(chunks, Mapping) else None
+        if staged is not None:
+            dev = staged["static"].device
+            t_idx = torch.as_tensor(np.asarray(idx), dtype=torch.long, device=dev)
+            def _take(t):
+                out = t[t_idx]
+                return out.to(self.device_, non_blocking=True) if out.device != torch.device(self.device_) else out
+            b_branches = {k: _take(v) for k, v in staged["branches"].items()}
+            b_masks = {k: _take(v) for k, v in staged["masks"].items()}
+            b_present = _take(staged["present"]).clone()
+            b_static = _take(staged["static"]).clone()
+            if apply_sensor_drop and rng is not None and (
+                self.augmentor_.sensor_drop_prob > 0 or self.augmentor_.sensor_drop_joint_prob > 0
+            ):
+                keep = torch.as_tensor(self.augmentor_.sample_modality_keep(len(idx), rng),
+                                        dtype=torch.bool, device=self.device_)
+                b_present = b_present & keep
+                for j, name in ((1, "thm"), (2, "tof")):
+                    dropped = ~keep[:, j]
+                    if dropped.any():
+                        if name in b_branches:
+                            b_branches[name] = b_branches[name].clone()
+                            b_branches[name][dropped] = 0.0
+                        if present_col_idx and name in present_col_idx:
+                            b_static[dropped, present_col_idx[name]] = 0.0
+            return b_branches, b_masks, b_present, b_static
         present = chunks["present"][idx].copy()
         static = chunks["static"][idx].copy()
         branches_np = {k: v[idx] for k, v in chunks["branches"].items()}
@@ -3045,21 +3288,34 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         return b_branches, b_masks, b_present, b_static
 
     def _evaluate_chunks(self, chunks: Mapping[str, Any], y_win: np.ndarray, criterion: nn.Module) -> Tuple[float, float]:
+        # Point 10: inference_mode, eval batch max(256, 4*batch), AMP, GPU accumulators.
         self.model_.eval()
+        bs = max(256, 4 * max(1, int(self.batch_size)))
+        while True:
+            try:
+                return self._evaluate_chunks_bs(chunks, y_win, criterion, bs)
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower() or bs <= 64:
+                    raise
+                bs = max(64, bs // 2)  # 256 -> 128 -> 64 fallback
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+    def _evaluate_chunks_bs(self, chunks, y_win, criterion, bs):
         n = len(y_win)
-        bs = max(1, int(self.batch_size))
-        total_loss = 0.0
-        correct = 0
-        with torch.no_grad():
+        total_loss_t = torch.zeros((), dtype=torch.float32, device=self.device_)
+        correct_t = torch.zeros((), dtype=torch.long, device=self.device_)
+        with torch.inference_mode():
             for start in range(0, n, bs):
                 idx = np.arange(start, min(n, start + bs))
                 b_branches, b_masks, b_present, b_static = self._slice_batch(chunks, idx)
                 b_y = torch.as_tensor(y_win[idx], dtype=torch.long, device=self.device_)
-                logits = self.model_(b_branches, b_masks, b_present, b_static)
-                loss = criterion(logits, b_y)
-                total_loss += float(loss.cpu().item()) * len(idx)
-                correct += int((logits.argmax(dim=-1) == b_y).sum().cpu().item())
-        return total_loss / max(1, n), correct / max(1, n)
+                with _autocast(self.device_):
+                    logits = self.model_(b_branches, b_masks, b_present, b_static)
+                loss = criterion(logits.float(), b_y)
+                total_loss_t = total_loss_t + loss * len(idx)
+                correct_t = correct_t + (logits.argmax(dim=-1) == b_y).sum()
+        return float(total_loss_t.item()) / max(1, n), int(correct_t.item()) / max(1, n)
 
     def get_history_dict(self) -> Dict[str, List[float]]:
         return dict(getattr(self, "history_", {}))
@@ -4580,6 +4836,7 @@ def _evaluate_candidate_cv(
     cv: Any,
     scoring: Any,
     error_score: float = -1.0,
+    device_override: Optional[str] = None,
 ) -> Tuple[List[float], float]:
     decoded = _decode_skopt_params(params)
     err = candidate_error(decoded, base_params=estimator.get_params(deep=True))
@@ -4597,9 +4854,22 @@ def _evaluate_candidate_cv(
         y_tr = y.loc[y.index[train_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
         y_va = y.loc[y.index[val_idx]] if isinstance(y, (pd.DataFrame, pd.Series)) and len(y) == len(X) else y
         model = clone(estimator).set_params(**decoded)
+        if device_override:  # point 6: pin worker to its GPU
+            try:
+                model.set_params(estimator__device=device_override)
+            except Exception:
+                try:
+                    model.set_params(device=device_override)
+                except Exception:
+                    pass
         try:
             model.fit(X_tr, y_tr)
             sc = float(scorer(model, X_va, y_va))
+            if sc < 0 and "Timeout" in str(getattr(model, "fit_error_", "")):
+                sc = 0.0  # point 1: timeout = penalised valid score, never -1
+        except TimeoutError as exc:
+            warnings.warn(f"Fold timed out, penalised valid score 0.0: {exc}", RuntimeWarning)
+            sc = 0.0
         except Exception as exc:
             warnings.warn(f"Fold evaluation failed: {exc}", RuntimeWarning)
             sc = float(error_score)
@@ -4742,6 +5012,9 @@ GASearchCV = MultiBranchGASearchCV
 HierarchicalGASearchCV = MultiBranchGASearchCV
 
 
+# Point 6 parallel design lives inside HierarchicalBayesSearchCV.fit (threads).
+
+
 class HierarchicalBayesSearchCV(BaseSearchCV):
     """Bayesian optimization search wrapper supporting JSON-encoded tuple/list categories and hierarchical caching.
 
@@ -4768,6 +5041,8 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
         pre_dispatch: Any = "n_jobs",
         return_train_score: bool = True,
         x0: Optional[Mapping[str, Any]] = None,
+        checkpoint_path: Optional[str] = None,
+        resume_from_checkpoint: bool = False,
     ):
         self.estimator = estimator
         self.search_spaces = search_spaces
@@ -4783,6 +5058,8 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
         self.pre_dispatch = pre_dispatch
         self.return_train_score = return_train_score
         self.x0 = x0
+        self.checkpoint_path = checkpoint_path
+        self.resume_from_checkpoint = resume_from_checkpoint
 
     @staticmethod
     def _default_starting_point(keys: Sequence[str], dimensions: Sequence[Any], base_params: Mapping[str, Any], user_x0: Optional[Mapping[str, Any]] = None) -> List[Any]:
@@ -4838,6 +5115,12 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
         dimensions = [space_dict[k] for k in keys]
         opt_kwargs = dict(self.optimizer_kwargs or {})
         opt_kwargs.setdefault("random_state", int(self.random_state or 42))
+        _ckpt_early = self.checkpoint_path or os.environ.get("CMI_BAYES_CHECKPOINT")
+        if _ckpt_early is None and Path("/kaggle/working").exists():
+            _ckpt_early = "/kaggle/working/bayes_checkpoint.json"
+        _saved_early = _read_bayes_checkpoint(_ckpt_early) if (_ckpt_early and self.resume_from_checkpoint) else None
+        if _saved_early and _saved_early.get("x_obs"):
+            opt_kwargs.setdefault("n_initial_points", 0)  # resumed points are the initial design
         opt = Optimizer(dimensions, **opt_kwargs)
 
         base_params = self.estimator.get_params(deep=True)
@@ -4845,44 +5128,121 @@ class HierarchicalBayesSearchCV(BaseSearchCV):
         all_params: List[Dict[str, Any]] = []
         all_fold_scores: List[List[float]] = []
         all_times: List[float] = []
+        x_obs: List[List[Any]] = []
+        y_obs: List[float] = []
 
-        initial_point = self._default_starting_point(keys, dimensions, base_params, self.x0)
+        # Point 16: checkpoint after every candidate; resume via x0/y0 tell.
+        ckpt = self.checkpoint_path or os.environ.get("CMI_BAYES_CHECKPOINT")
+        if ckpt is None and Path("/kaggle/working").exists():
+            ckpt = "/kaggle/working/bayes_checkpoint.json"
         total_iters = max(1, int(self.n_iter))
-        best_so_far = -float("inf")
-        for it in range(total_iters):
-            x_point = initial_point if it == 0 else opt.ask()
-            raw_cand = dict(zip(keys, x_point))
-            decoded = _decode_skopt_params(raw_cand)
-            sig = _canonical_candidate_key(decoded, base_params=base_params)
-            cached_hit = sig in cache
-            if cached_hit:
-                fold_scores, elapsed = cache[sig]
-            else:
-                if self.error_score == "raise":
-                    err = candidate_error(decoded, base_params=base_params)
-                    if err is not None:
-                        raise InvalidParams(err)
-                fold_scores, elapsed = _evaluate_candidate_cv(
+        done = 0
+        if ckpt and self.resume_from_checkpoint:
+            saved = _read_bayes_checkpoint(ckpt)
+            if saved and saved.get("keys") == keys and saved.get("x_obs"):
+                x_obs = [list(x) for x in saved["x_obs"]]
+                y_obs = [float(v) for v in saved["y_obs"]]
+                all_params = list(saved.get("params", []))
+                all_fold_scores = [list(v) for v in saved.get("fold_scores", [])]
+                all_times = [float(v) for v in saved.get("times", [])]
+                for xp, yp in zip(x_obs, y_obs):
+                    opt.tell(xp, yp)
+                done = len(x_obs)
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"[Bayes resume] {done} candidates restored from {ckpt}", flush=True)
+
+        def _checkpoint():
+            if not ckpt:
+                return
+            try:
+                _write_bayes_checkpoint(ckpt, {
+                    "keys": keys, "x_obs": x_obs, "y_obs": y_obs,
+                    "params": all_params, "fold_scores": all_fold_scores,
+                    "times": all_times, "n_iter": total_iters,
+                    "best_score": max((-v for v in y_obs), default=None),
+                    "random_state": int(self.random_state or 42),
+                    "cache_version": CACHE_VERSION,
+                    "space_keys": keys,
+                    "saved_at": time.time(),
+                })
+            except Exception as exc:
+                warnings.warn(f"Bayes checkpoint write failed: {exc}", RuntimeWarning)
+
+        # Point 6: 2 candidates in parallel, one per GPU, when requested and
+        # available. Sequential otherwise (identical ask/tell semantics).
+        parallel = 2 if (int(self.n_jobs or 1) >= 2 and torch.cuda.is_available()
+                         and torch.cuda.device_count() >= 2) else 1
+        # Threads, not spawn: notebook-safe, shared feature cache, torch
+        # releases the GIL on GPU work; each thread pins its own device.
+        # Parent alone owns skopt ask/tell; pair order preserved, never
+        # completion order. Thread failure -> penalised valid score, still told.
+        def _eval_thread(task):
+            decoded, device = task
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.set_device(device)
+                    torch.backends.cudnn.benchmark = True
+                return _evaluate_candidate_cv(
                     self.estimator, decoded, X, y, groups, cv, self.scoring,
                     error_score=-1.0 if self.error_score == "raise" else float(self.error_score),
-                )
-                cache[sig] = (fold_scores, elapsed)
+                    device_override=device)
+            except Exception as exc:
+                warnings.warn(f"Parallel candidate failed ({exc}); penalised valid score", RuntimeWarning)
+                n_splits = len(list(cv.split(X, y, groups)))
+                return [0.0] * n_splits, 0.0
 
-            mean_sc = float(np.mean(fold_scores))
-            if mean_sc > best_so_far:
-                best_so_far = mean_sc
-            opt.tell(x_point, -mean_sc)
-            all_params.append(decoded)
-            all_fold_scores.append(fold_scores)
-            all_times.append(elapsed)
-            if self.verbose and int(self.verbose) > 0:
-                tag = " (cached)" if cached_hit else ""
-                print(
-                    f"[Bayes {it + 1}/{total_iters}] cv_score={mean_sc:.4f} | "
-                    f"best={best_so_far:.4f} ({elapsed:.1f}s){tag}",
-                    flush=True,
-                )
-
+        initial_point = self._default_starting_point(keys, dimensions, base_params, self.x0)
+        best_so_far = max((-v for v in y_obs), default=-float("inf"))
+        try:
+            while done < total_iters:
+                batch_n = 1 if done == 0 else min(parallel, total_iters - done)
+                if done == 0:
+                    points = [initial_point]
+                elif batch_n == 1:
+                    points = [opt.ask()]
+                else:
+                    points = opt.ask(n_points=batch_n)
+                decoded_batch = [_decode_skopt_params(dict(zip(keys, xp))) for xp in points]
+                for decoded in decoded_batch:
+                    if self.error_score == "raise":
+                        err = candidate_error(decoded, base_params=base_params)
+                        if err is not None:
+                            raise InvalidParams(err)
+                sigs = [_canonical_candidate_key(d, base_params=base_params) for d in decoded_batch]
+                results: List[Optional[Tuple[List[float], float]]] = [
+                    cache.get(sig) for sig in sigs]
+                todo = [i for i, r in enumerate(results) if r is None]
+                if todo:
+                    err_sc = -1.0 if self.error_score == "raise" else float(self.error_score)
+                    if parallel == 2 and len(todo) > 1:
+                        from concurrent.futures import ThreadPoolExecutor
+                        tasks = [(decoded_batch[i], f"cuda:{j % 2}") for j, i in enumerate(todo)]
+                        with ThreadPoolExecutor(max_workers=2) as _ex:
+                            evaluated = list(_ex.map(_eval_thread, tasks))  # order preserved
+                    else:
+                        evaluated = [_evaluate_candidate_cv(
+                            self.estimator, decoded_batch[i], X, y, groups, cv,
+                            self.scoring, error_score=err_sc) for i in todo]
+                    for i, res in zip(todo, evaluated):
+                        results[i] = res
+                        cache[sigs[i]] = res
+                for xp, decoded, sig, (fold_scores, elapsed) in zip(points, decoded_batch, sigs, results):
+                    mean_sc = float(np.mean(fold_scores))
+                    best_so_far = max(best_so_far, mean_sc)
+                    opt.tell(xp, -mean_sc)
+                    x_obs.append([_encode_skopt_item(v) if not isinstance(v, (int, float, str, bool, type(None))) else v for v in xp])
+                    y_obs.append(-mean_sc)
+                    all_params.append(decoded)
+                    all_fold_scores.append(fold_scores)
+                    all_times.append(elapsed)
+                    done += 1
+                    _checkpoint()  # point 16: after every candidate
+                    if self.verbose and int(self.verbose) > 0:
+                        print(f"[Bayes {done}/{total_iters}] cv_score={mean_sc:.4f} | "
+                              f"best={best_so_far:.4f} ({elapsed:.1f}s)", flush=True)
+        finally:
+            pass
+        self.x_obs_, self.y_obs_ = x_obs, y_obs
         return _finalize_search_results(self, all_params, all_fold_scores, all_times, X, y)
     # Inherits predict / predict_proba / score from BaseSearchCV
 
