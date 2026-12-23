@@ -7,6 +7,16 @@ from utils import (MultiModalSequenceExtractor, SignalDescriptorOptions, TSAugme
 from sklearn.pipeline import Pipeline
 from sklearn.model_selection import GroupShuffleSplit
 from skopt.space import Categorical, Integer
+from unittest.mock import patch
+
+
+_LOAD_STATE_DICT_CALLS = []
+_ORIGINAL_LOAD_STATE_DICT = torch.nn.Module.load_state_dict
+
+
+def _track_load_state_dict(module, *args, **kwargs):
+    _LOAD_STATE_DICT_CALLS.append(module)
+    return _ORIGINAL_LOAD_STATE_DICT(module, *args, **kwargs)
 
 print('torch', torch.__version__, 'cuda', torch.cuda.is_available())
 assert utils._amp_enabled('cpu') is False
@@ -56,10 +66,19 @@ assert clf.epochs_run_ == 3 and not clf.fit_failed_
 
 # timeout: tiny budget -> >=1 epoch, timed_out, model usable, score valid not -1
 clf2 = make_clf(epochs=100, max_candidate_seconds=0.001)
-clf2.fit(df, y)
+_LOAD_STATE_DICT_CALLS.clear()
+with patch.object(torch.nn.Module, 'load_state_dict', new=_track_load_state_dict):
+    clf2.fit(df, y)
 print('timeout fit epochs', clf2.epochs_run_, 'timed_out', clf2.timed_out_, 'failed', clf2.fit_failed_)
 assert clf2.timed_out_ and clf2.epochs_run_ >= 1 and not clf2.fit_failed_
+assert clf2.model_ not in _LOAD_STATE_DICT_CALLS
 sc = clf2.score(df, y); print('timeout score', sc); assert sc >= 0
+
+clf3 = make_clf(epochs=100, max_candidate_seconds=0.001, restore_best_weights=True)
+_LOAD_STATE_DICT_CALLS.clear()
+with patch.object(torch.nn.Module, 'load_state_dict', new=_track_load_state_dict):
+    clf3.fit(df, y)
+assert clf3.timed_out_ and clf3.model_ in _LOAD_STATE_DICT_CALLS
 
 # Bayes checkpoint + resume (CPU sequential ask/tell path)
 with tempfile.TemporaryDirectory() as td:

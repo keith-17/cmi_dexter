@@ -73,7 +73,7 @@ PRETRAINING_PARAM_SPACE = {
     'estimator__extractor__pretraining_max_sequences_per_class': [None],
     'estimator__extractor__pretraining_balance_classes': [False],
     'estimator__extractor__pretraining_random_state': [random_state],
-    'estimator__extractor__finetuning_source': ['target'],
+    'estimator__extractor__finetuning_source': ['all'],
     'estimator__extractor__finetuning_label_column': [TARGET_COL],
     'estimator__extractor__finetuning_include_classes': [None],
     'estimator__extractor__finetuning_exclude_classes': [None],

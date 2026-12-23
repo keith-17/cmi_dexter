@@ -10,8 +10,8 @@ All significant design decisions made during the v4 Honeycomb refactor of `cmi_d
 - **Trade-off**: `src/base_utils.py` is larger as a single file, organized into 10 clearly delimited architectural sections with strict parent–child class boundaries.
 
 ## D2. `ProblematicSequenceFilter` Left 100% Untouched
-- **Decision**: Keep `ProblematicSequenceFilter(HoneycombBase)` in `src/base_utils.py` byte-for-byte identical to `HEAD`—never edited, replaced, deleted, or silently enabled.
-- **Rationale**: Explicit project invariant to preserve exact backward compatibility for existing exploratory pipelines and prevent unrequested data filtering. Verified by `test_problematic_sequence_filter_remains_untouched` and git diff against `HEAD`.
+- **Decision**: Keep `ProblematicSequenceFilter(HoneycombBase)` in `src/base_utils.py` byte-for-byte identical to `HEAD`. The multibranch child may opt into the built-in filter explicitly; `None`/`False` leaves data unchanged, and the skew thresholds are inactive in that state.
+- **Rationale**: Preserve exact backward compatibility for existing exploratory pipelines and prevent silent data filtering while allowing an explicit per-candidate filter choice. Verified by `test_problematic_sequence_filter_remains_untouched` and focused multibranch filter tests.
 
 ## D3. Library-First Static Feature Backends (Deleting Hand-Rolled Proxies)
 - **Decision**: Delete the hand-rolled `_tsfresh_features` bypass (including its fabricated `log1p(mean_abs_change/...)` proxy disguised as `approximate_entropy`) and the hand-rolled `_tsfel_features` 16-feature bypass. Route `static_backend` dynamically through `FEATURE_REGISTRY.get_backend()` supporting six real `FeatureBackend` children in `src/base_utils.py`: `TSFELBackend`, `TSFreshBackend`, `Catch22Backend`, `TSFlexBackend`, `SeglearnBackend`, and `SktimeBackend`.

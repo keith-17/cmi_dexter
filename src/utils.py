@@ -211,6 +211,7 @@ try:
         MetricEnvelope,
         MultiScaleCell,
         OrientationPostureCell,
+        ProblematicSequenceFilter,
         PhysicsKernel,
         SeglearnBackend,
         SequenceAggregationCell,
@@ -345,6 +346,7 @@ except ImportError:
         MetricEnvelope,
         MultiScaleCell,
         OrientationPostureCell,
+        ProblematicSequenceFilter,
         PhysicsKernel,
         SeglearnBackend,
         SequenceAggregationCell,
@@ -542,7 +544,10 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         row_sampling_rate=100.0, align_mode="time", resample_method="poly",
         imu_native_sampling_rate=100.0, rot_native_sampling_rate=100.0,
         thm_native_sampling_rate=20.0, tof_native_sampling_rate=20.0,
-        imu_target_sampling_rate=None, thm_target_sampling_rate=None, tof_target_sampling_rate=None,
+        imu_target_sampling_rate=None, rot_target_sampling_rate=None,
+        thm_target_sampling_rate=None, tof_target_sampling_rate=None,
+        filter_problematic_sequences=None, ideal_skew_threshold=1.35,
+        problematic_features_threshold=6,
         # --- windows (seconds) ---
         window_seconds=2.5, stride_ratio=0.75, final_window_mode="overlap",
         max_windows_per_sequence=200, window_cap_policy="uniform",
@@ -596,8 +601,12 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         self.thm_native_sampling_rate = thm_native_sampling_rate
         self.tof_native_sampling_rate = tof_native_sampling_rate
         self.imu_target_sampling_rate = imu_target_sampling_rate
+        self.rot_target_sampling_rate = rot_target_sampling_rate
         self.thm_target_sampling_rate = thm_target_sampling_rate
         self.tof_target_sampling_rate = tof_target_sampling_rate
+        self.filter_problematic_sequences = filter_problematic_sequences
+        self.ideal_skew_threshold = ideal_skew_threshold
+        self.problematic_features_threshold = problematic_features_threshold
         self.window_seconds = window_seconds
         self.stride_ratio = stride_ratio
         self.final_window_mode = final_window_mode
@@ -690,6 +699,12 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         rates: Dict[str, float] = {}
         if "imu" in mods:
             rates["imu"] = positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate")
+            if self.rot_target_sampling_rate is not None:
+                rot_rate = positive_rate(self.rot_target_sampling_rate, "rot target sampling rate")
+                if not np.isclose(rot_rate, rates["imu"]):
+                    raise InvalidParams(
+                        "rot_target_sampling_rate must match the effective IMU target sampling rate"
+                    )
         if "thm" in mods and self.thm_modes is not None:
             rates["thm"] = positive_rate(self.thm_target_sampling_rate or self.thm_native_sampling_rate, "thm rate")
         if "tof" in mods and self.tof_modes is not None:
@@ -787,6 +802,16 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             raise InvalidParams("stride_ratio must be in (0, 1]")
         if float(self.window_seconds) <= 0:
             raise InvalidParams("window_seconds must be positive")
+        if self.filter_problematic_sequences not in (None, False, True):
+            raise InvalidParams("filter_problematic_sequences must be None, False, or True")
+        if self.filter_problematic_sequences:
+            skew_threshold = float(self.ideal_skew_threshold)
+            if not np.isfinite(skew_threshold) or skew_threshold <= 0:
+                raise InvalidParams("ideal_skew_threshold must be positive and finite")
+            feature_threshold = float(self.problematic_features_threshold)
+            if (not np.isfinite(feature_threshold) or feature_threshold <= 0
+                    or feature_threshold != int(feature_threshold)):
+                raise InvalidParams("problematic_features_threshold must be a positive integer")
         rates = self.branch_rates()
         for name in ("imu", "rot", "thm", "tof"):
             positive_rate(getattr(self, f"{name}_native_sampling_rate"), f"{name} native rate")
@@ -939,6 +964,15 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         self.validate()
         if self.sequence_col not in X:
             raise ValueError(f"X must contain {self.sequence_col!r}")
+        if self.filter_problematic_sequences:
+            problematic_filter = ProblematicSequenceFilter(
+                ideal_skew_threshold=self.ideal_skew_threshold,
+                problematic_features_threshold=self.problematic_features_threshold,
+                sequence_col=self.sequence_col,
+            ).fit(X)
+            X = problematic_filter.transform(X)
+            if X.empty:
+                raise InvalidParams("Problematic-sequence filtering removed every input row")
         flip_subjects = detect_upside_down_subjects(X) if self.fix_upside_down_orientation else ()
         if self.canonicalize_handedness or flip_subjects:
             work_df = canonicalize_handedness_frame(
@@ -3652,7 +3686,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 self.timed_out_ = True
                 if self.verbose and int(self.verbose) > 0:
                     print(f"  [timeout] budget {budget:.0f}s hit before epoch {epoch}; "
-                          f"scoring best epoch {self.best_epoch_} (point 1)", flush=True)
+                          f"stopping after epoch {epoch - 1} (point 1)", flush=True)
                 break
             _t_epoch = time.monotonic(); _t_epoch_pc = time.perf_counter()
             self.model_.train()
@@ -3776,7 +3810,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             if val_loss < best_val_loss - 1e-6:
                 best_val_loss = val_loss
                 self.best_epoch_ = epoch
-                best_state = {k: v.detach().cpu().clone() for k, v in self.model_.state_dict().items()}
+                if self.restore_best_weights:
+                    best_state = {k: v.detach().cpu().clone() for k, v in self.model_.state_dict().items()}
                 patience_left = int(self.early_stopping_patience)
             elif int(self.early_stopping_patience) > 0:
                 patience_left -= 1
@@ -3784,7 +3819,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     break
 
         self.epochs_run_ = len(self.history_["loss"])
-        if (self.restore_best_weights or getattr(self, "timed_out_", False)) and best_state is not None:
+        if self.restore_best_weights and best_state is not None:
             self.model_.load_state_dict({k: v.to(self.device_) for k, v in best_state.items()})
         elif ema_state is not None:
             self.model_.load_state_dict({k: v.to(self.device_) for k, v in ema_state.items()})
@@ -5217,6 +5252,11 @@ def inactive_parameters_for_candidate(params: Mapping[str, Any]) -> set:
     # 3. Modality disables & preprocessing toggles
     if not p.get("extractor__canonicalize_handedness", False):
         inactive.add(f"{prefix}extractor__handedness_col")
+    if not p.get("extractor__filter_problematic_sequences", False):
+        inactive.update({
+            f"{prefix}extractor__ideal_skew_threshold",
+            f"{prefix}extractor__problematic_features_threshold",
+        })
     mods_str = p.get("extractor__modalities", "all")
     try:
         active_mods = _pipe_modes(mods_str, MODALITIES, name="modalities") or set(MODALITIES)
@@ -5655,7 +5695,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         random_state: int = 42,
         verbose: int = 1,
         error_score: float = -1.0,
-        n_jobs: int = 1,
+        n_jobs: int = -1,
         *,
         param_grid: Optional[Mapping[str, Any]] = None,
         crossover_probability: Optional[float] = None,
@@ -5706,11 +5746,22 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         raw_space = self.param_space if self.param_space is not None else self.param_grid
         space = prepare_evolutionary_space(raw_space)
         cv = self.cv or GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=int(self.random_state or 42))
+        cv_splits = list(cv.split(X, y, groups))
+        if not cv_splits:
+            raise ValueError("Evolutionary search requires at least one CV split")
         base_params = self.estimator.get_params(deep=True)
 
         pop_size = max(2, int(self.population_size))
         n_gen = max(0, int(self.generations))
         population = [self._sample_individual(space, rng) for _ in range(pop_size)]
+        gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        gpu_workers, parallel_folds, parallel_candidates = _gpu_parallel_plan(
+            self.n_jobs, gpu_count, len(cv_splits))
+        devices = tuple(f"cuda:{i}" for i in range(gpu_workers)) if gpu_count else ()
+        if self.verbose and int(self.verbose) > 0:
+            worker_label = f"{gpu_workers} GPU worker(s)" if gpu_count else "CPU"
+            parallel_axis = "folds" if parallel_folds else "candidates" if parallel_candidates else "serially"
+            print(f"[GA] evaluating {parallel_axis} with {worker_label}", flush=True)
 
         cache: Dict[str, Tuple[List[float], float]] = {}
         all_params: List[Dict[str, Any]] = []
@@ -5718,18 +5769,57 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         all_times: List[float] = []
 
         def evaluate_pop(pop: List[Dict[str, Any]], gen_idx: int) -> List[float]:
-            means: List[float] = []
+            pending: Dict[str, Tuple[Dict[str, Any], List[int]]] = {}
+            results: List[Optional[Tuple[List[float], float]]] = [None] * len(pop)
+            cache_hits = [False] * len(pop)
             for cand_idx, cand in enumerate(pop, start=1):
                 sig = _canonical_candidate_key(cand, base_params=base_params)
-                cached_hit = sig in cache
-                if cached_hit:
-                    fold_scores, elapsed = cache[sig]
+                if sig in cache:
+                    results[cand_idx - 1] = cache[sig]
+                    cache_hits[cand_idx - 1] = True
+                elif sig in pending:
+                    pending[sig][1].append(cand_idx - 1)
+                    cache_hits[cand_idx - 1] = True
                 else:
-                    fold_scores, elapsed = _evaluate_candidate_cv(
+                    pending[sig] = (cand, [cand_idx - 1])
+
+            pending_items = list(pending.items())
+            evaluated: List[Tuple[List[float], float]] = []
+            if parallel_candidates and pending_items:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=min(gpu_workers, len(pending_items))) as executor:
+                    futures = [
+                        executor.submit(
+                            _evaluate_candidate_cv,
+                            self.estimator, cand, X, y, groups, cv, self.scoring,
+                            error_score=float(self.error_score),
+                            device_override=devices[index % gpu_workers],
+                            fold_splits=cv_splits,
+                        )
+                        for index, (_, (cand, _)) in enumerate(pending_items)
+                    ]
+                    evaluated = [future.result() for future in futures]
+            else:
+                for _, (cand, _) in pending_items:
+                    evaluated.append(_evaluate_candidate_cv(
                         self.estimator, cand, X, y, groups, cv, self.scoring,
                         error_score=float(self.error_score),
-                    )
-                    cache[sig] = (fold_scores, elapsed)
+                        device_override=devices[0] if devices and not parallel_folds else None,
+                        fold_splits=cv_splits,
+                        fold_devices=devices if parallel_folds else None,
+                    ))
+
+            for (sig, (_, indices)), result in zip(pending_items, evaluated):
+                cache[sig] = result
+                for index in indices:
+                    results[index] = result
+
+            means: List[float] = []
+            for cand_idx, (cand, result, cached_hit) in enumerate(zip(pop, results, cache_hits), start=1):
+                if result is None:
+                    raise RuntimeError("Evolutionary candidate evaluation produced no result")
+                fold_scores, elapsed = result
                 decoded = _decode_skopt_params(cand)
                 all_params.append(decoded)
                 all_fold_scores.append(fold_scores)
@@ -5771,7 +5861,7 @@ GASearchCV = MultiBranchGASearchCV
 HierarchicalGASearchCV = MultiBranchGASearchCV
 
 
-# Point 6 GPU-pinned scheduling is shared by grid and Bayesian search modes.
+# Point 6 GPU-pinned scheduling is shared by grid, Bayesian, and evolutionary search.
 
 
 class MultiBranchSearchCV(BaseSearchCV):
@@ -6180,6 +6270,15 @@ def run_validation_searches(
             experiment_df, protocol,
             train_size=train_size, n_splits=n_splits, random_state=random_state,
         )
+        if target_col == "bfrb":
+            for partition_name, partition in (("train", X_train), ("holdout", X_test)):
+                if "bfrb" not in partition or partition["bfrb"].nunique() != 9:
+                    raise ValueError(
+                        f"{partition_name} split must contain all nine bfrb classes; "
+                        f"found {partition.get('bfrb', pd.Series(dtype=object)).nunique()}."
+                    )
+                if not partition["bfrb"].eq("non_bfrb").any():
+                    raise ValueError(f"{partition_name} split contains no non-target sequences.")
         n_tr_seq = X_train[SEQ_COL].nunique()
         n_te_seq = X_test[SEQ_COL].nunique()
         print(
@@ -6218,6 +6317,7 @@ def run_validation_searches(
         succeeded = best_fit_ok and np.isfinite(best_score) and best_score > -1.0
 
         eval_res: Dict[str, Any] = {}
+        cv_metric_rows: List[Dict[str, float]] = []
         ho_proba: Optional[np.ndarray] = None
         ho_seq_ids: Optional[pd.Index] = None
         ho_y_true: Optional[pd.Series] = None
@@ -6233,6 +6333,33 @@ def run_validation_searches(
                 ho_proba = best_model.predict_proba(X_test)
                 ho_y_meta = y_test.drop_duplicates(SEQ_COL).set_index(y_test.drop_duplicates(SEQ_COL)[SEQ_COL].astype(str))[target_col]
                 ho_y_true = ho_y_meta.reindex(ho_seq_ids)
+
+        # Search CV records the competition score for every candidate. Refit
+        # the selected candidate on each fold once to report its component
+        # metrics on the complete target + non-target validation fold.
+        if succeeded and best_model is not None:
+            for fold_i, (tr_i, va_i) in enumerate(cv_object.split(X_train, y_train, groups=groups)):
+                fold_model = clone(best_model)
+                X_fold_train = X_train.iloc[tr_i]
+                y_fold_train = y_train.iloc[tr_i]
+                X_fold_valid = X_train.iloc[va_i]
+                y_fold_valid = y_train.iloc[va_i]
+                if target_col == "bfrb":
+                    if y_fold_train["bfrb"].nunique() != 9 or y_fold_valid["bfrb"].nunique() != 9:
+                        raise ValueError("Each bfrb CV fold must contain all nine classes.")
+                    if not y_fold_train["bfrb"].eq("non_bfrb").any() or not y_fold_valid["bfrb"].eq("non_bfrb").any():
+                        raise ValueError("Each bfrb CV fold must include non-target sequences.")
+                fold_model.fit(X_fold_train, y_fold_train)
+                fold_predictions = fold_model.predict(X_fold_valid)
+                fold_metrics = evaluate_holdout(
+                    y_fold_valid, fold_predictions, target_col=target_col, verbose=False,
+                )
+                cv_metric_rows.append({
+                    "binary_f1": float(fold_metrics.get("binary_f1", np.nan)),
+                    "gesture_f1": float(fold_metrics.get("gesture_f1", np.nan)),
+                    "overall_macro_f1": float(fold_metrics.get("overall_macro_f1", fold_metrics.get("macro_f1", np.nan))),
+                    "competition_score": float(fold_metrics.get("competition_score", np.nan)),
+                })
 
         if succeeded and save_ensemble_bundle and hasattr(best_est, "save_bundle"):
             b_target = (
@@ -6306,6 +6433,7 @@ def run_validation_searches(
             saved_bundle_path = str(saved_path)
 
         cv_df = pd.DataFrame(run_search.cv_results_)
+        cv_metrics = pd.DataFrame(cv_metric_rows)
         cv_df["validation_mode"] = v_mode
         cv_df["search_mode"] = search_mode
         cv_df["best_cv_score"] = best_score
@@ -6317,11 +6445,16 @@ def run_validation_searches(
             "group_column": g_col,
             "search_mode": search_mode,
             "best_cv_score": best_score,
+            "cv_competition_score": (float(cv_metrics["competition_score"].mean()) if len(cv_metrics) else best_score),
+            "cv_binary_f1": (float(cv_metrics["binary_f1"].mean()) if len(cv_metrics) else np.nan),
+            "cv_gesture_f1": (float(cv_metrics["gesture_f1"].mean()) if len(cv_metrics) else np.nan),
+            "cv_overall_macro_f1": (float(cv_metrics["overall_macro_f1"].mean()) if len(cv_metrics) else np.nan),
             "holdout_score": eval_res.get("competition_score", np.nan),
             "holdout_competition_score": eval_res.get("competition_score", np.nan),
             "holdout_binary_f1": eval_res.get("binary_f1", np.nan),
             "holdout_gesture_f1": eval_res.get("gesture_f1", np.nan),
             "holdout_macro_f1": eval_res.get("macro_f1", np.nan),
+            "cv_fold_metrics": cv_metric_rows,
         }
         protocol_results.append(summary_row)
         run_entry = {
@@ -6338,6 +6471,7 @@ def run_validation_searches(
             "best_params": best_params,
             "eval_results": eval_res,
             "holdout_results": eval_res,
+            "cv_metrics": cv_metric_rows,
             "experiment_succeeded": succeeded,
             "bundle_dir": saved_bundle_path,
         }

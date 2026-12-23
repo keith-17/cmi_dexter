@@ -104,6 +104,7 @@ class OpenSourceStackAndExtractorTests(unittest.TestCase):
         ext_custom = MultiModalSequenceExtractor(
             window_seconds=2.0,
             imu_target_sampling_rate=50.0,
+            rot_target_sampling_rate=50.0,
             thm_target_sampling_rate=25.0,
             tof_target_sampling_rate=25.0,
             static_backend="none",
@@ -121,6 +122,64 @@ class OpenSourceStackAndExtractorTests(unittest.TestCase):
         self.assertEqual(chunks_custom["branches"]["thm"].shape[1], 50)
         self.assertEqual(chunks_custom["branches"]["tof"].shape[1], 50)
         self.assertTrue(np.isfinite(chunks_custom["static"]).all())
+
+    def test_problematic_filter_none_disables_thresholds_and_true_filters_sequences(self):
+        disabled = MultiModalSequenceExtractor(
+            filter_problematic_sequences=None,
+            ideal_skew_threshold=None,
+            problematic_features_threshold=None,
+            static_backend="none",
+        )
+        self.assertIs(disabled.validate(), disabled)
+
+        thresholds = {
+            "estimator__extractor__ideal_skew_threshold",
+            "estimator__extractor__problematic_features_threshold",
+        }
+        inactive = inactive_parameters_for_candidate({
+            "estimator__extractor__filter_problematic_sequences": None,
+            "estimator__extractor__ideal_skew_threshold": None,
+            "estimator__extractor__problematic_features_threshold": -1,
+        })
+        self.assertTrue(thresholds <= inactive)
+        active = inactive_parameters_for_candidate({
+            "estimator__extractor__filter_problematic_sequences": True,
+            "estimator__extractor__ideal_skew_threshold": 1.0,
+            "estimator__extractor__problematic_features_threshold": 4,
+        })
+        self.assertTrue(thresholds.isdisjoint(active))
+
+        df = self.df.copy()
+        sequence_ids = df["sequence_id"].astype(str)
+        bad_sequence, good_sequence = sequence_ids.drop_duplicates().iloc[:2]
+        sensor_columns = [
+            "acc_x", "acc_y", "acc_z", "rot_x", "rot_y", "rot_z", "rot_w",
+        ]
+        bad_rows = df.index[sequence_ids == bad_sequence]
+        df.loc[bad_rows, sensor_columns] = 0.0
+        df.loc[bad_rows[-1], sensor_columns] = 10.0
+        good_rows = df.index[sequence_ids == good_sequence]
+        symmetric = np.tile([-1.0, 1.0], (len(good_rows) + 1) // 2)[:len(good_rows)]
+        df.loc[good_rows, sensor_columns] = np.repeat(symmetric[:, None], len(sensor_columns), axis=1)
+
+        enabled = MultiModalSequenceExtractor(
+            filter_problematic_sequences=True,
+            ideal_skew_threshold=1.0,
+            problematic_features_threshold=4,
+            static_backend="none",
+        )
+        chunks = enabled.raw_chunks(df)
+        kept_ids = set(chunks["sequence_ids"].astype(str))
+        self.assertNotIn(bad_sequence, kept_ids)
+        self.assertIn(good_sequence, kept_ids)
+
+        mismatched_rot_rate = MultiModalSequenceExtractor(
+            imu_target_sampling_rate=50.0,
+            rot_target_sampling_rate=25.0,
+            static_backend="none",
+        )
+        with self.assertRaisesRegex(InvalidParams, "must match the effective IMU target"):
+            mismatched_rot_rate.branch_rates()
 
     def test_signal_descriptor_features_and_canonical_names(self):
         """Verify all signal descriptor features across IMU, Thm, and ToF under canonical naming."""

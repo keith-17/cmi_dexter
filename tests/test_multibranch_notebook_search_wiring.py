@@ -22,6 +22,17 @@ def code_cells(relative):
             if cell['cell_type'] == 'code']
 
 
+def parameter_dict(source, name):
+    tree = ast.parse(source)
+    assignment = next(node for node in ast.walk(tree)
+                      if isinstance(node, ast.Assign)
+                      and any(isinstance(target, ast.Name) and target.id == name
+                              for target in node.targets)
+                      and isinstance(node.value, ast.Dict))
+    return {ast.literal_eval(key): value for key, value in zip(assignment.value.keys,
+                                                               assignment.value.values)}
+
+
 class NotebookConditionalSearchWiringTests(unittest.TestCase):
     def test_legacy_bayes_alias_uses_reloaded_conditional_class_and_optional_guard(self):
         for relative in LEGACY:
@@ -79,6 +90,41 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                 exec(code, namespace)
                 self.assertEqual(namespace['candidate_rule_metrics']['unique_candidate_count'], 3)
                 self.assertFalse(namespace['candidate_rule_metrics']['search_exhausted'])
+
+    def test_grid_bayes_evolution_share_fixed_problem_filter_and_timeout_rules(self):
+        sources = code_cells('notebooks/multibranch.ipynb')
+        grid_source = next(source for source in sources if 'GRID_PARAM_SPACE = {' in source)
+        bayes_source = next(source for source in sources if 'BAYESIAN_PARAM_SPACE = dict()' in source)
+        evo_source = next(source for source in sources if 'EVOLUTIONARY_PARAM_SPACE = {' in source)
+        config_source = next(source for source in sources if 'n_jobs = -1' in source)
+
+        grid = parameter_dict(grid_source, 'GRID_PARAM_SPACE')
+        bayes = parameter_dict(bayes_source, 'BAYESIAN_PARAM_SPACE')
+        evo = parameter_dict(evo_source, 'EVOLUTIONARY_PARAM_SPACE')
+        required = {
+            'estimator__extractor__rot_target_sampling_rate',
+            'estimator__extractor__ideal_skew_threshold',
+            'estimator__extractor__problematic_features_threshold',
+            'estimator__max_candidate_seconds',
+            'estimator__restore_best_weights',
+        }
+        self.assertTrue(required <= set(grid))
+        self.assertTrue(required <= set(bayes))
+        self.assertNotIn('estimator__extractor__filter_problematic_sequences', grid)
+        self.assertNotIn('estimator__extractor__filter_problematic_sequences', bayes)
+        self.assertEqual(ast.literal_eval(grid['estimator__extractor__ideal_skew_threshold'].elts[0]), None)
+        self.assertEqual(ast.literal_eval(grid['estimator__extractor__problematic_features_threshold'].elts[0]), 6)
+        self.assertIsNone(ast.literal_eval(bayes['estimator__extractor__ideal_skew_threshold'].args[0].elts[0]))
+        self.assertEqual(ast.literal_eval(bayes['estimator__extractor__problematic_features_threshold'].args[0].elts[0]), 6)
+        self.assertEqual(set(bayes), set(evo))
+        for key in bayes:
+            expected = (ast.unparse(bayes[key])
+                        .replace('Categorical(', 'ECat(')
+                        .replace('Integer(', 'EInt(')
+                        .replace('Real(', 'EFloat('))
+            self.assertEqual(ast.unparse(evo[key]), expected, key)
+        self.assertIn("n_jobs = -1", config_source)
+        self.assertIn("save_ensemble_bundle = False", config_source)
 
 
 if __name__ == '__main__':

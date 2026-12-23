@@ -8131,7 +8131,7 @@ class SequenceExtractor(BaseSequenceExtractor):
         pretraining_max_sequences_per_class: Optional[int] = None,
         pretraining_balance_classes: bool = False,
         pretraining_random_state: Optional[int] = 42,
-        finetuning_source: str = "target",
+        finetuning_source: str = "all",
         finetuning_label_column: str = "bfrb",
         finetuning_include_classes: Optional[List[Any]] = None,
         finetuning_exclude_classes: Optional[List[Any]] = None,
@@ -9699,6 +9699,10 @@ def evaluate_holdout(y_test_df: pd.DataFrame, y_pred, target_col: str = "bfrb", 
             )
         else:
             gesture_f1 = 0.0
+        overall_macro_f1 = f1_score(
+            y_test_seq[target_col].astype(str).values,
+            np.asarray(y_pred, dtype=str), average="macro", zero_division=0,
+        )
         comp_score = (binary_f1 + gesture_f1) / 2.0
         if verbose:
             print("\n" + "=" * 60)
@@ -9706,6 +9710,7 @@ def evaluate_holdout(y_test_df: pd.DataFrame, y_pred, target_col: str = "bfrb", 
             print("=" * 60)
             print(f"Binary F1 (non_bfrb vs bfrb): {binary_f1:.4f}")
             print(f"BFRB Gesture Macro F1: {gesture_f1:.4f}")
+            print(f"Overall 9-class Macro F1: {overall_macro_f1:.4f}")
             print(f"COMPETITION SCORE: {comp_score:.4f}")
             if target_mask.sum() > 0:
                 print("\n" + "-" * 40)
@@ -9719,7 +9724,14 @@ def evaluate_holdout(y_test_df: pd.DataFrame, y_pred, target_col: str = "bfrb", 
             f"{target_col}_true": y_test_seq[target_col].values,
             f"{target_col}_pred": y_pred,
         })
-        return {"binary_f1": binary_f1, "gesture_f1": gesture_f1, "competition_score": comp_score, "results_df": results_df}
+        return {
+            "binary_f1": binary_f1,
+            "gesture_f1": gesture_f1,
+            "overall_macro_f1": overall_macro_f1,
+            "macro_f1": overall_macro_f1,
+            "competition_score": comp_score,
+            "results_df": results_df,
+        }
     y_true_values = y_test_seq[target_col].astype(str).values
     y_pred_values = np.asarray(y_pred, dtype=str)
     macro_f1 = f1_score(y_true_values, y_pred_values, average="macro", zero_division=0)
@@ -9739,6 +9751,30 @@ def evaluate_holdout(y_test_df: pd.DataFrame, y_pred, target_col: str = "bfrb", 
         f"{target_col}_pred": y_pred_values,
     })
     return {"macro_f1": macro_f1, "competition_score": macro_f1, "results_df": results_df}
+
+
+def build_submission_frame(sequence_ids, predictions, valid_gestures=None) -> pd.DataFrame:
+    """Build the CMI sequence-level submission schema from model predictions."""
+    ids = pd.Series(list(sequence_ids), name="sequence_id")
+    if ids.isna().any() or ids.duplicated().any():
+        raise ValueError("sequence_ids must be non-missing and unique.")
+    if isinstance(predictions, pd.Series):
+        if predictions.index.name == "sequence_id":
+            preds = predictions.reindex(ids).to_numpy()
+        else:
+            preds = predictions.to_numpy()
+    else:
+        preds = np.asarray(predictions)
+    if len(preds) != len(ids):
+        raise ValueError("predictions must contain one label per sequence_id.")
+    mapped = np.asarray(["Non-Target" if str(value) == "non_bfrb" else str(value) for value in preds])
+    if pd.isna(mapped).any():
+        raise ValueError("predictions must not contain missing gesture labels.")
+    if valid_gestures is not None:
+        invalid = sorted(set(mapped) - set(map(str, valid_gestures)))
+        if invalid:
+            raise ValueError(f"Predicted gestures are not valid for the competition: {invalid}")
+    return pd.DataFrame({"sequence_id": ids.to_numpy(), "gesture": mapped})
 
 
 # ---------------------------------------------------------------------------

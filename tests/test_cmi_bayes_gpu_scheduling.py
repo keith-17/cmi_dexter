@@ -61,6 +61,12 @@ def _constant_score(model, X_val, y_val):
     return 0.5
 
 
+def _sample_distinct_ga_candidate(search, space, rng):
+    index = getattr(search, "_gpu_test_candidate_index", 0)
+    search._gpu_test_candidate_index = index + 1
+    return {"value": index + 1}
+
+
 @unittest.skipUnless(TORCH_AVAILABLE, "PyTorch is required for GPU scheduling tests")
 class BayesGpuSchedulingTests(unittest.TestCase):
     def test_multiple_splits_parallelize_folds_and_single_split_parallelizes_candidates(self):
@@ -115,6 +121,31 @@ class BayesGpuSchedulingTests(unittest.TestCase):
             "cuda:0", "cuda:1", "cuda:2",
         })
         self.assertEqual(len(search.cv_results_["params"]), 3)
+
+    def test_evolutionary_search_assigns_concurrent_candidates_to_available_gpus(self):
+        _DeviceRecordingEstimator.seen_devices = []
+        _DeviceRecordingEstimator.barrier = threading.Barrier(2)
+        search = utils.MultiBranchGASearchCV(
+            _DeviceRecordingEstimator(),
+            param_space={"value": utils.ECat([1, 2])},
+            cv=_OneFold(),
+            scoring=_constant_score,
+            population_size=2,
+            generations=0,
+            refit=False,
+            random_state=42,
+            n_jobs=-1,
+        )
+
+        with patch.object(utils.MultiBranchGASearchCV, "_sample_individual", _sample_distinct_ga_candidate), \
+                patch.object(utils, "candidate_error", return_value=None), \
+                patch.object(utils.torch.cuda, "is_available", return_value=True), \
+                patch.object(utils.torch.cuda, "device_count", return_value=2), \
+                patch.object(utils.torch.cuda, "set_device"):
+            search.fit(pd.DataFrame({"value": np.arange(4)}), pd.Series([0, 1, 0, 1]))
+
+        self.assertEqual(set(_DeviceRecordingEstimator.seen_devices), {"cuda:0", "cuda:1"})
+        self.assertEqual(len(search.cv_results_["params"]), 2)
 
 
 if __name__ == "__main__":

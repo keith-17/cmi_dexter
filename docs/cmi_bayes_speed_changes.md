@@ -11,7 +11,8 @@ from the snapshot (composite target, mixup, phase head, EMA) were not imported;
 the repository's existing behavior for these remained intact while the speed
 changes were integrated.
 Integrated into the existing `notebooks/multibranch.ipynb` (1200-second
-candidate cap; Bayes/grid search use `n_jobs = -1` to use every available GPU).
+candidate cap; grid/Bayes/evolutionary search use `n_jobs = -1` to use every
+available GPU).
 Smoke test:
 `tests/test_cmi_bayes_speed_smoke.py`.
 
@@ -21,10 +22,11 @@ Smoke test:
    `_evaluate_candidate_cv`): budget check no longer raises. Extraction
    overrunning still trains >=1 epoch. End-of-epoch estimate (last epoch
    seconds x1.1 safety) stops before an epoch that would overrun 1200s.
-   `best_state` always tracked (CPU clone on improvement) and restored on
-   timeout even though `restore_best_weights=False`. Sets
-   `timed_out_`, logs `[timeout] ... scoring best epoch N`. Timeout in CV
-   scoring maps to penalised valid 0.0, never -1.
+   The current epoch finishes; training stops before starting the next epoch.
+   Best weights are copied/restored only when `restore_best_weights=True`;
+   otherwise the last completed epoch is scored. Sets `timed_out_` without
+   failing the candidate. Timeout in CV scoring maps to penalised valid 0.0,
+   never -1.
 2. **FP16 AMP** (`_autocast`, `_grad_scaler` helpers; training loop):
    autocast forward, logits `.float()` so focal/CE loss is FP32 outside
    autocast, `scaler.scale(loss).backward()`, `unscale_` before grad clip,
@@ -44,15 +46,19 @@ Smoke test:
    fallback on OOM), labels staged too. Batches index tensors; sensor-drop
    done with tensor ops. Loss/correct are FP32/long GPU accumulators,
    `.item()` once per epoch. `zero_grad(set_to_none=True)` retained.
-6. **GPU-pinned parallel search** (`MultiBranchSearchCV`): with multiple CV
-   splits, evaluate one candidate
+6. **GPU-pinned parallel search** (`MultiBranchSearchCV`,
+   `MultiBranchGASearchCV`): with multiple CV splits, evaluate one candidate
    and queue its folds across all available GPUs; with a single split, evaluate
-   multiple candidates concurrently, one per GPU. Threads pin each fold or
-   candidate via `estimator__device` and thread-local `set_device`. Bayes
-   retains parent-only skopt ask/tell and ordered results; grid results also
-   remain in parameter-grid order. Sequential when only one GPU worker is
-   requested or available. Bayes' initial candidate remains unpaired, though
-   its folds can still use multiple GPUs.
+   multiple candidates concurrently, one per GPU. Evolutionary candidates are
+   evaluated concurrently within each population; cache hits are reused before
+   dispatch. Threads pin each fold or candidate via `estimator__device` and
+   thread-local `set_device`. Bayes retains parent-only skopt ask/tell and
+   ordered results; grid results remain in parameter-grid order. Sequential
+   when only one GPU worker is requested or available. Bayes' initial
+   candidate remains unpaired, though its folds can still use multiple GPUs.
+   The evolutionary notebook space mirrors Bayesian values using `ECat` and
+   `EFloat`; all three modes receive the same `max_candidate_seconds` and
+   `restore_best_weights=False` search settings.
 9. **cudnn.benchmark=True** at import, in fit, and in parallel threads.
    Note: epoch 1 pays kernel autotune sweep per new shape.
 10. **Validation** (`_evaluate_chunks`): `inference_mode`, eval batch
@@ -101,8 +107,7 @@ First Kaggle run should be watched on candidate 1-3 for NaN/OOM.
 - GPU-resident staging doubles chunk memory (numpy + tensors). OOM fallback
   is per-tensor pinned CPU; a mid-staging OOM could leave mixed residency,
   handled by non_blocking transfer in _slice_batch.
-- best_state CPU clone on every val improvement adds epoch overhead
-  (needed for point 1 with restore_best_weights=False).
+- Best-state CPU cloning happens only when `restore_best_weights=True`.
 - Cache key hashing chunk bytes each featurize call costs some CPU;
   still far cheaper than tsfresh/tsfel recompute. Cache grows unbounded
   across 37 candidates: watch Kaggle RAM, many distinct extractor configs
