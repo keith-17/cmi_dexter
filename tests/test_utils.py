@@ -792,6 +792,8 @@ class EndToEndSearchAndImportanceIntegrationTests(unittest.TestCase):
             self.assertTrue(Path(runs["summary_path"]).is_file())
             primary = runs["runs"][0]
             self.assertTrue(primary["experiment_succeeded"])
+            self.assertIsNone(primary["bundle_dir"])
+            self.assertEqual(list(Path(tmpdir).glob("*_bundle")), [])
             self.assertIn("competition_score", primary["holdout_results"])
 
             # Verify permutation importance on internal validation sequences

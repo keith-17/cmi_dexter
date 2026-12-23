@@ -6152,8 +6152,8 @@ def run_validation_searches(
     search_mode: str = "bayes",
     timestamp: Optional[str] = None,
     quick_save: bool = True,
-    save_ensemble_bundle: bool = True,
-    save_oof: Any = "auto",
+    save_ensemble_bundle: bool = False,
+    save_oof: Any = False,
     bundle_dir: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Run hyperparameter search across configured validation protocols, evaluate holdout, and persist ensemble bundles."""
