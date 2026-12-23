@@ -62,13 +62,17 @@ def _grad_scaler(device):
         return torch.amp.GradScaler("cuda", enabled=True)
     return torch.amp.GradScaler("cuda", enabled=False)
 
+def _sanitise_fp32(t):
+    """FP32 sanitise before AMP: no NaN/inf, clamp inside FP16 range (<65504)."""
+    return torch.nan_to_num(t.float(), nan=0.0, posinf=1e4, neginf=-1e4).clamp(-1e4, 1e4)
+
 # Point 3: module-level caches (extractors are cloned per candidate, so an
 # instance cache would never hit). Keyed by data fingerprint + extractor
 # settings; values deep-copied in/out so downstream mutation cannot poison.
 _SPEED_CACHE: Dict[str, Any] = {}
 _SPEED_CACHE_LOCK = _threading.Lock()
 SPEED_CACHE_STATS = {"raw_hit": 0, "raw_miss": 0, "feat_hit": 0, "feat_miss": 0}
-CACHE_VERSION = "speed-v1-2026-12-23"  # bump invalidates all cache keys
+CACHE_VERSION = "speed-v2-fp16fix-2026-12-23"  # bump invalidates all cache keys
 
 def _stable_repr(obj: Any) -> str:
     if isinstance(obj, Mapping):
@@ -1756,15 +1760,15 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 continue
             mean, std = self.scalers_[name]
             arr = (chunks["branches"][name] - mean) / std
-            if self.static_clip is not None:
-                arr = np.clip(arr, -self.static_clip * 5, self.static_clip * 5)
+            _bound = float(self.static_clip) * 5 if self.static_clip is not None else 1e4
+            arr = np.clip(np.nan_to_num(arr, nan=0.0, posinf=_bound, neginf=-_bound), -_bound, _bound)
             arr = arr * chunks["masks"][name][:, :, None] * chunks["present"][:, j][:, None, None]
             branches[name] = arr.astype(np.float32)
         out["branches"] = branches
         mean, std = self.static_scaler_
         static = (chunks["static"] - mean) / std
-        if self.static_clip is not None:
-            static = np.clip(static, -float(self.static_clip), float(self.static_clip))
+        _sbound = float(self.static_clip) if self.static_clip is not None else 1e4
+        static = np.clip(np.nan_to_num(static, nan=0.0, posinf=_sbound, neginf=-_sbound), -_sbound, _sbound)
         out["static"] = static.astype(np.float32)
         return out
 
@@ -2629,8 +2633,9 @@ class TemporalAttentionPool(nn.Module):
         valid = mask.bool()
         any_valid = valid.any(dim=1, keepdim=True)
         safe_mask = torch.where(any_valid, valid, torch.ones_like(valid))
-        logits = logits.masked_fill(~safe_mask, -1e9)
-        weights = torch.softmax(logits, dim=1).unsqueeze(-1)
+        _neg = torch.finfo(logits.dtype).min if logits.dtype.is_floating_point else -1e4
+        logits = logits.masked_fill(~safe_mask, _neg)
+        weights = torch.softmax(logits.float(), dim=1).to(x.dtype).unsqueeze(-1)
         pooled = (x * weights).sum(dim=1)
         pooled = pooled * any_valid.to(x.dtype)
         return self.proj(pooled)
@@ -3880,7 +3885,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                             b_branches[name][dropped] = 0.0
                         if present_col_idx and name in present_col_idx:
                             b_static[dropped, present_col_idx[name]] = 0.0
-            return b_branches, b_masks, b_present, b_static
+            b_branches = {k: _sanitise_fp32(v) for k, v in b_branches.items()}
+            return b_branches, b_masks, b_present, _sanitise_fp32(b_static)
         present = chunks["present"][idx].copy()
         static = chunks["static"][idx].copy()
         branches_np = {k: v[idx] for k, v in chunks["branches"].items()}
@@ -3909,7 +3915,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         }
         b_present = torch.as_tensor(present, dtype=torch.bool, device=self.device_)
         b_static = torch.as_tensor(static, dtype=torch.float32, device=self.device_)
-        return b_branches, b_masks, b_present, b_static
+        b_branches = {k: _sanitise_fp32(v) for k, v in b_branches.items()}
+        return b_branches, b_masks, b_present, _sanitise_fp32(b_static)
 
     def _evaluate_chunks(self, chunks: Mapping[str, Any], y_win: np.ndarray, criterion: nn.Module) -> Tuple[float, float]:
         # Point 10: inference_mode, eval batch max(256, 4*batch), AMP, GPU accumulators.
@@ -5823,7 +5830,8 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     ))
 
             for (sig, (_, indices)), result in zip(pending_items, evaluated):
-                cache[sig] = result
+                if float(np.mean(result[0])) > float(self.error_score):  # never cache failures
+                    cache[sig] = result
                 for index in indices:
                     results[index] = result
 
@@ -6059,7 +6067,7 @@ class MultiBranchSearchCV(BaseSearchCV):
         done = 0
         if ckpt and self.resume_from_checkpoint:
             saved = _read_bayes_checkpoint(ckpt)
-            if saved and saved.get("keys") == keys and saved.get("x_obs"):
+            if saved and saved.get("keys") == keys and saved.get("x_obs") and any(float(v) < 1.0 for v in saved.get("y_obs", [])):
                 x_obs = [list(x) for x in saved["x_obs"]]
                 y_obs = [float(v) for v in saved["y_obs"]]
                 all_params = list(saved.get("params", []))
@@ -6125,7 +6133,8 @@ class MultiBranchSearchCV(BaseSearchCV):
                                 fold_devices=devices if parallel_folds else None))
                     for i, res in zip(todo, evaluated):
                         results[i] = res
-                        cache[sigs[i]] = res
+                        if float(np.mean(res[0])) > err_sc:  # never cache failures
+                            cache[sigs[i]] = res
                 for xp, decoded, sig, (fold_scores, elapsed) in zip(points, decoded_batch, sigs, results):
                     mean_sc = float(np.mean(fold_scores))
                     best_so_far = max(best_so_far, mean_sc)
