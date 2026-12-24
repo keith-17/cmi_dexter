@@ -72,7 +72,7 @@ def _sanitise_fp32(t):
 _SPEED_CACHE: Dict[str, Any] = {}
 _SPEED_CACHE_LOCK = _threading.Lock()
 SPEED_CACHE_STATS = {"raw_hit": 0, "raw_miss": 0, "feat_hit": 0, "feat_miss": 0}
-CACHE_VERSION = "speed-v2-fp16fix-2026-12-23"  # bump invalidates all cache keys
+CACHE_VERSION = "speed-v3-validspace-2026-12-24"  # bump invalidates all cache keys + stale Bayes checkpoints
 
 def _stable_repr(obj: Any) -> str:
     if isinstance(obj, Mapping):
@@ -5589,6 +5589,9 @@ def _evaluate_cv_fold(
         warnings.warn(f"Fold timed out, penalised valid score 0.0: {exc}", RuntimeWarning)
         return 0.0
     except Exception as exc:
+        # print as well as warn: notebook warning filters must not hide the
+        # reason a candidate scored error_score (v35: 33 silent -1s).
+        print(f"[Candidate failure] fold evaluation failed: {type(exc).__name__}: {exc}", flush=True)
         warnings.warn(f"Fold evaluation failed: {exc}", RuntimeWarning)
         return float(error_score)
 
@@ -5610,7 +5613,8 @@ def _evaluate_candidate_cv(
     splits = list(fold_splits) if fold_splits is not None else list(cv.split(X, y, groups))
     err = candidate_error(decoded, base_params=estimator.get_params(deep=True))
     if err is not None:
-        warnings.warn(f"Candidate skipped before CV ({err})", RuntimeWarning)
+        print(f"Candidate skipped: invalid before CV ({err})", flush=True)
+        warnings.warn(f"Candidate skipped: invalid before CV ({err})", RuntimeWarning)
         return [float(error_score)] * len(splits), 0.0
 
     t0 = time.time()
@@ -5884,6 +5888,42 @@ HierarchicalGASearchCV = MultiBranchGASearchCV
 # Point 6 GPU-pinned scheduling is shared by grid, Bayesian, and evolutionary search.
 
 
+def _bayes_space_preflight(
+    keys: Sequence[str],
+    dimensions: Sequence[Any],
+    reference_point: Sequence[Any],
+    base_params: Mapping[str, Any],
+) -> List[str]:
+    """List categorical choices that are invalid against the reference point.
+
+    v35 root cause: the notebook ``acc_modes`` space offered 32 combos of
+    raw/smoothed/velocity/displacement/jerk while the extractor only accepts
+    {raw, linear, jerk}; 28/32 categories were invalid before CV and each
+    silently consumed one of the 37 Bayes iterations as a 0.0s -1.  Swapping
+    each multi-choice category into the (valid) reference point surfaces such
+    vocabulary mismatches up front.  A category flagged here can still be
+    valid in combination with other non-reference choices (cross-constraints),
+    so this reports rather than prunes; the ask loop in ``fit`` is what
+    guarantees invalid proposals never spend the evaluation budget.
+    """
+    problems: List[str] = []
+    reference = _decode_skopt_params(dict(zip(keys, reference_point)))
+    ref_err = candidate_error(reference, base_params=base_params)
+    if ref_err is not None:
+        problems.append(f"reference/initial point is invalid: {ref_err}")
+    for key, dim in zip(keys, dimensions):
+        categories = getattr(dim, "categories", None)
+        if not categories or len(categories) < 2:
+            continue
+        for category in categories:
+            trial = dict(reference)
+            trial[key] = _decode_skopt_params({key: category})[key]
+            err = candidate_error(trial, base_params=base_params)
+            if err is not None:
+                problems.append(f"{key}={category!r}: {err}")
+    return problems
+
+
 class MultiBranchSearchCV(BaseSearchCV):
     """Multibranch grid/Bayesian search with shared GPU-aware CV evaluation.
 
@@ -6043,41 +6083,76 @@ class MultiBranchSearchCV(BaseSearchCV):
         dimensions = [space_dict[k] for k in keys]
         opt_kwargs = dict(self.optimizer_kwargs or {})
         opt_kwargs.setdefault("random_state", int(self.random_state or 42))
-        _ckpt_early = self.checkpoint_path or os.environ.get("CMI_BAYES_CHECKPOINT")
-        if _ckpt_early is None and Path("/kaggle/working").exists():
-            _ckpt_early = "/kaggle/working/bayes_checkpoint.json"
-        _saved_early = _read_bayes_checkpoint(_ckpt_early) if (_ckpt_early and self.resume_from_checkpoint) else None
-        if _saved_early and _saved_early.get("x_obs"):
+        base_params = self.estimator.get_params(deep=True)
+        err_sc = -1.0 if self.error_score == "raise" else float(self.error_score)
+        total_iters = max(1, int(self.n_iter))
+
+        # Point 16: checkpoint after every candidate; resume via x0/y0 tell.
+        # Resume must never replay stale failures: a checkpoint from an older
+        # CACHE_VERSION is ignored outright, and individual rows that scored
+        # error_score (or no longer validate, e.g. v35's invalid acc_modes
+        # proposals) are dropped so they cannot consume the new budget or
+        # poison the GP with penalty tells.
+        ckpt = self.checkpoint_path or os.environ.get("CMI_BAYES_CHECKPOINT")
+        if ckpt is None and Path("/kaggle/working").exists():
+            ckpt = "/kaggle/working/bayes_checkpoint.json"
+        resumed: List[Tuple[List[Any], float, Dict[str, Any], List[float], float]] = []
+        if ckpt and self.resume_from_checkpoint:
+            saved = _read_bayes_checkpoint(ckpt)
+            if saved and saved.get("cache_version") != CACHE_VERSION:
+                print(f"[Bayes resume] ignoring checkpoint {ckpt}: cache_version "
+                      f"{saved.get('cache_version')!r} != {CACHE_VERSION!r} (stale run, not replayed)", flush=True)
+            elif saved and saved.get("keys") == keys and saved.get("x_obs"):
+                rows = zip(saved["x_obs"], saved.get("y_obs", []), saved.get("params", []),
+                           saved.get("fold_scores", []), saved.get("times", []))
+                dropped = 0
+                for xp, yp, params, fold_scores, elapsed in rows:
+                    mean_sc = float(np.mean(fold_scores)) if fold_scores else -float(yp)
+                    if mean_sc <= err_sc or candidate_error(params, base_params=base_params) is not None:
+                        dropped += 1
+                        continue
+                    resumed.append((list(xp), float(yp), dict(params),
+                                    [float(v) for v in fold_scores], float(elapsed)))
+                if dropped:
+                    print(f"[Bayes resume] dropped {dropped} stale failure/invalid checkpoint "
+                          f"row(s); they do not count toward n_iter={total_iters}", flush=True)
+            elif saved:
+                print(f"[Bayes resume] ignoring checkpoint {ckpt}: search-space keys differ", flush=True)
+        if resumed:
             opt_kwargs.setdefault("n_initial_points", 0)  # resumed points are the initial design
         opt = Optimizer(dimensions, **opt_kwargs)
 
-        base_params = self.estimator.get_params(deep=True)
         cache: Dict[str, Tuple[List[float], float]] = {}
         all_params: List[Dict[str, Any]] = []
         all_fold_scores: List[List[float]] = []
         all_times: List[float] = []
         x_obs: List[List[Any]] = []
         y_obs: List[float] = []
+        seen_sigs: set = set()
+        score_by_sig: Dict[str, float] = {}
+        for xp, yp, params, fold_scores, elapsed in resumed:
+            opt.tell(xp, yp)
+            x_obs.append(xp); y_obs.append(yp); all_params.append(params)
+            all_fold_scores.append(fold_scores); all_times.append(elapsed)
+            sig = _canonical_candidate_key(params, base_params=base_params)
+            seen_sigs.add(sig)
+            score_by_sig[sig] = float(np.mean(fold_scores))
+            if float(np.mean(fold_scores)) > err_sc:  # never cache failures
+                cache[sig] = (fold_scores, elapsed)
+        done = len(x_obs)
+        if done and self.verbose and int(self.verbose) > 0:
+            print(f"[Bayes resume] {done} candidates restored from {ckpt}", flush=True)
 
-        # Point 16: checkpoint after every candidate; resume via x0/y0 tell.
-        ckpt = self.checkpoint_path or os.environ.get("CMI_BAYES_CHECKPOINT")
-        if ckpt is None and Path("/kaggle/working").exists():
-            ckpt = "/kaggle/working/bayes_checkpoint.json"
-        total_iters = max(1, int(self.n_iter))
-        done = 0
-        if ckpt and self.resume_from_checkpoint:
-            saved = _read_bayes_checkpoint(ckpt)
-            if saved and saved.get("keys") == keys and saved.get("x_obs") and any(float(v) < 1.0 for v in saved.get("y_obs", [])):
-                x_obs = [list(x) for x in saved["x_obs"]]
-                y_obs = [float(v) for v in saved["y_obs"]]
-                all_params = list(saved.get("params", []))
-                all_fold_scores = [list(v) for v in saved.get("fold_scores", [])]
-                all_times = [float(v) for v in saved.get("times", [])]
-                for xp, yp in zip(x_obs, y_obs):
-                    opt.tell(xp, yp)
-                done = len(x_obs)
-                if self.verbose and int(self.verbose) > 0:
-                    print(f"[Bayes resume] {done} candidates restored from {ckpt}", flush=True)
+        # Preflight: name invalid categories before spending any GPU time.
+        initial_point = self._default_starting_point(keys, dimensions, base_params, self.x0)
+        problems = _bayes_space_preflight(keys, dimensions, initial_point, base_params)
+        self.space_preflight_problems_ = problems
+        if problems:
+            print(f"[Bayes preflight] {len(problems)} categor(ies) invalid against the "
+                  f"reference point; proposals using them will be rejected and resampled "
+                  f"without spending the n_iter={total_iters} budget:", flush=True)
+            for problem in problems:
+                print(f"[Bayes preflight]   {problem}", flush=True)
 
         # Point 6: use both GPUs for folds when CV has multiple splits; with
         # one split, evaluate two Bayesian candidates at once instead.
@@ -6087,58 +6162,93 @@ class MultiBranchSearchCV(BaseSearchCV):
         devices = tuple(f"cuda:{i}" for i in range(gpu_workers)) if gpu_count else ()
         # Threads are notebook-safe. The parent alone owns skopt ask/tell,
         # preserving candidate order and avoiding concurrent optimizer access.
-        initial_point = self._default_starting_point(keys, dimensions, base_params, self.x0)
         best_so_far = max((-v for v in y_obs), default=-float("inf"))
+        rejected = invalid_rejected = duplicate_rejected = 0
+        max_rejections = max(200, 50 * total_iters)
+        initial_pending = done == 0
         try:
             while done < total_iters:
                 batch_n = 1 if done == 0 or not parallel_candidates else min(gpu_workers, total_iters - done)
-                if done == 0:
-                    points = [initial_point]
-                elif batch_n == 1:
-                    points = [opt.ask()]
-                else:
-                    points = opt.ask(n_points=batch_n)
-                decoded_batch = [_decode_skopt_params(dict(zip(keys, xp))) for xp in points]
-                for decoded in decoded_batch:
-                    if self.error_score == "raise":
-                        err = candidate_error(decoded, base_params=base_params)
-                        if err is not None:
-                            raise InvalidParams(err)
-                sigs = [_canonical_candidate_key(d, base_params=base_params) for d in decoded_batch]
-                results: List[Optional[Tuple[List[float], float]]] = [
-                    cache.get(sig) for sig in sigs]
-                todo = [i for i, r in enumerate(results) if r is None]
-                if todo:
-                    err_sc = -1.0 if self.error_score == "raise" else float(self.error_score)
-                    if parallel_candidates and len(todo) > 1:
-                        from concurrent.futures import ThreadPoolExecutor
-                        tasks = [
-                            (
-                                self.estimator, decoded_batch[i], devices[j % gpu_workers],
-                                X, y, groups, cv, self.scoring,
-                                -1.0 if self.error_score == "raise" else float(self.error_score),
-                                cv_splits,
-                            )
-                            for j, i in enumerate(todo)
-                        ]
-                        with ThreadPoolExecutor(max_workers=gpu_workers) as _ex:
-                            evaluated = list(_ex.map(_evaluate_bayes_candidate_thread, tasks))
+                # Collect a batch of distinct, valid proposals. Invalid or
+                # canonical-duplicate proposals are told to the optimizer
+                # (penalty, or the known score for an already-evaluated
+                # duplicate) so ask() moves on, but they are NOT counted
+                # toward n_iter, NOT recorded in cv_results_/checkpoint, and
+                # never served from cache: every counted candidate is a real
+                # distinct evaluation.
+                points: List[List[Any]] = []
+                decoded_batch: List[Dict[str, Any]] = []
+                sigs: List[str] = []
+                while len(points) < batch_n:
+                    if initial_pending:
+                        asked = [initial_point]
+                        initial_pending = False
                     else:
-                        evaluated = []
-                        for i in todo:
-                            evaluated.append(_evaluate_candidate_cv(
-                                self.estimator, decoded_batch[i], X, y, groups, cv,
-                                self.scoring, error_score=err_sc,
-                                fold_splits=cv_splits,
-                                fold_devices=devices if parallel_folds else None))
-                    for i, res in zip(todo, evaluated):
-                        results[i] = res
-                        if float(np.mean(res[0])) > err_sc:  # never cache failures
-                            cache[sigs[i]] = res
+                        need = batch_n - len(points)
+                        asked = opt.ask(n_points=need) if need > 1 else [opt.ask()]
+                    for xp in asked:
+                        if len(points) >= batch_n:
+                            break
+                        decoded = _decode_skopt_params(dict(zip(keys, xp)))
+                        err = candidate_error(decoded, base_params=base_params)
+                        sig = _canonical_candidate_key(decoded, base_params=base_params)
+                        if err is not None or sig in seen_sigs or sig in sigs:
+                            if err is not None and self.error_score == "raise":
+                                raise InvalidParams(err)
+                            rejected += 1
+                            if err is not None:
+                                invalid_rejected += 1
+                                reason = f"invalid proposal: {err}"
+                                tell_y = -err_sc
+                            else:
+                                duplicate_rejected += 1
+                                reason = "canonical duplicate of an evaluated/held candidate"
+                                tell_y = -score_by_sig.get(sig, err_sc)
+                            print(f"[Bayes rejected {rejected}] {reason}; resampling, "
+                                  f"not counted toward n_iter={total_iters}", flush=True)
+                            opt.tell(xp, tell_y)
+                            if rejected > max_rejections:
+                                raise RuntimeError(
+                                    f"Bayes search rejected {rejected} proposals "
+                                    f"({invalid_rejected} invalid, {duplicate_rejected} duplicate) "
+                                    f"with only {done}/{total_iters} evaluated; fix the search "
+                                    f"space (see [Bayes preflight] above). Last rejection: {reason}")
+                            continue
+                        points.append(list(xp))
+                        decoded_batch.append(decoded)
+                        sigs.append(sig)
+                if parallel_candidates and len(points) > 1:
+                    from concurrent.futures import ThreadPoolExecutor
+                    tasks = [
+                        (
+                            self.estimator, decoded_batch[i], devices[i % gpu_workers],
+                            X, y, groups, cv, self.scoring, err_sc, cv_splits,
+                        )
+                        for i in range(len(points))
+                    ]
+                    with ThreadPoolExecutor(max_workers=gpu_workers) as _ex:
+                        results = list(_ex.map(_evaluate_bayes_candidate_thread, tasks))
+                else:
+                    results = [
+                        _evaluate_candidate_cv(
+                            self.estimator, decoded, X, y, groups, cv,
+                            self.scoring, error_score=err_sc,
+                            fold_splits=cv_splits,
+                            fold_devices=devices if parallel_folds else None)
+                        for decoded in decoded_batch
+                    ]
                 for xp, decoded, sig, (fold_scores, elapsed) in zip(points, decoded_batch, sigs, results):
                     mean_sc = float(np.mean(fold_scores))
+                    if mean_sc <= err_sc:
+                        print(f"[Bayes failure] candidate {done + 1}/{total_iters} scored "
+                              f"{mean_sc:.4f} (error_score); reason printed above, "
+                              f"result not cached", flush=True)
                     best_so_far = max(best_so_far, mean_sc)
                     opt.tell(xp, -mean_sc)
+                    seen_sigs.add(sig)
+                    score_by_sig[sig] = mean_sc
+                    if mean_sc > err_sc:  # never cache failures
+                        cache[sig] = (fold_scores, elapsed)
                     x_obs.append([_encode_skopt_item(v) if not isinstance(v, (int, float, str, bool, type(None))) else v for v in xp])
                     y_obs.append(-mean_sc)
                     all_params.append(decoded)
@@ -6153,10 +6263,11 @@ class MultiBranchSearchCV(BaseSearchCV):
                         print(f"[Bayes {done}/{total_iters}] cv_score={mean_sc:.4f} | "
                               f"best={best_so_far:.4f} ({elapsed:.1f}s)", flush=True)
         finally:
-            pass
+            self.rejected_proposal_count_ = rejected
+            self.invalid_proposal_count_ = invalid_rejected
+            self.duplicate_proposal_count_ = duplicate_rejected
         self.x_obs_, self.y_obs_ = x_obs, y_obs
         return _finalize_search_results(self, all_params, all_fold_scores, all_times, X, y)
-
 
 HierarchicalBayesSearchCV = MultiBranchSearchCV
 
