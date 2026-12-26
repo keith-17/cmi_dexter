@@ -6374,11 +6374,16 @@ def run_validation_searches(
     search_mode: str = "bayes",
     timestamp: Optional[str] = None,
     quick_save: bool = True,
-    save_ensemble_bundle: bool = False,
+    save_ensemble_bundle: bool = True,  # save best candidate weights+config+manifest by default
     save_oof: Any = False,
     bundle_dir: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Run hyperparameter search across configured validation protocols, evaluate holdout, and persist ensemble bundles."""
+    """Run search, evaluate holdout, and persist only candidate results and best-candidate weights.
+
+    Saved: experiments CSV (all candidate results), summary JSON, and bundle
+    weights.pt + config.json + manifest.json. No data or submission files.
+    OOF/holdout probabilities only when save_oof is explicitly enabled.
+    """
     out_dir = Path(results_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = timestamp or time.strftime("%Y%m%d_%H%M%S")
@@ -6460,7 +6465,7 @@ def run_validation_searches(
             eval_res = evaluate_holdout(
                 y_test, y_pred, target_col=target_col, verbose=True,
             )
-            if save_ensemble_bundle and hasattr(best_model, "predict_proba"):
+            if save_ensemble_bundle and save_oof and hasattr(best_model, "predict_proba"):  # proba files only on explicit opt-in
                 ho_seq_ids = pd.Index(X_test[SEQ_COL].astype(str).unique(), name=SEQ_COL)
                 ho_proba = best_model.predict_proba(X_test)
                 ho_y_meta = y_test.drop_duplicates(SEQ_COL).set_index(y_test.drop_duplicates(SEQ_COL)[SEQ_COL].astype(str))[target_col]

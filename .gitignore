@@ -49,3 +49,13 @@ results_*/
 
 
 .venv-kaggle/
+
+# Candidate weights/results are run outputs, never commit data/submissions
+*.pt
+*.pth
+*.parquet
+submission.csv
+submission.parquet
+train.csv
+test.csv
+*_bundle/

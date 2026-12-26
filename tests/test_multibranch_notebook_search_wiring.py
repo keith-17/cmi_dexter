@@ -124,7 +124,7 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                         .replace('Real(', 'EFloat('))
             self.assertEqual(ast.unparse(evo[key]), expected, key)
         self.assertIn("n_jobs = -1", config_source)
-        self.assertIn("save_ensemble_bundle = False", config_source)
+        self.assertIn("save_ensemble_bundle = True", config_source)
 
 
 if __name__ == '__main__':
