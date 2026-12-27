@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+import textwrap
 from pathlib import Path
 
 import matplotlib
@@ -13,6 +14,34 @@ from matplotlib.backends.backend_pdf import PdfPages
 
 DEFAULT_BAD_THRESHOLD = 0.71
 ROWS_PER_PAGE = 18
+
+
+PRUNING_PLAN = {
+    "fix_upside_down_orientation": "2 -> 1: True only",
+    "filter_mode": "7 -> 3: median, wavelet, median_lowpass",
+    "rotation_modes": "12 -> 3: quaternion, euler|angular_velocity, None",
+    "thm_modes": "11 -> 3: centered, centered_diff, centered|diff|centered_diff",
+    "tof_modes": "12 -> 3: raw|pooled_stats|sensor_stats, sensor_stats, pooled_stats|sensor_stats",
+    "acc_modes": "7 -> 3: raw|jerk, linear, raw|linear",
+    "arch": "3 -> 2: modernbert_seq, transformer_gru",
+    "branch_units": "5 -> 3: 300, 600, 800",
+    "dense_units": "5 -> 2: 300, 400",
+    "fusion_type": "2 -> 1: attention",
+    "dense_layers": "2 -> 1: 2",
+    "learning_rate": "range -> 5e-7 to 6e-5",
+}
+
+
+def pruning_for_parameter(parameter: str, distinct_values: int) -> str:
+    short_name = parameter.split("__")[-1]
+    if short_name in PRUNING_PLAN:
+        return PRUNING_PLAN[short_name]
+    return f"{distinct_values} -> {distinct_values}: keep open / unpruned"
+
+
+def wrap_cell_text(value: object) -> str:
+    text = str(value) if str(value) else "-"
+    return "\n".join(textwrap.wrap(text, width=42)) or "-"
 
 
 def load_checkpoint(checkpoint_path: Path) -> dict:
@@ -55,7 +84,7 @@ def verdict_for_parameter(values: list, scores: list, bad_threshold: float) -> s
 
 def build_parameter_row(parameter: str, checkpoint: dict, bad_threshold: float) -> dict:
     values = [params.get(parameter) for params in checkpoint["params"]]
-    scores = checkpoint["y_obs"]
+    scores = [abs(score) for score in checkpoint["y_obs"]]
     bad_values = [v for v, s in zip(values, scores) if s < bad_threshold]
     good_values = [v for v, s in zip(values, scores) if s >= bad_threshold]
     means = mean_score_by_value(values, scores)
@@ -71,6 +100,7 @@ def build_parameter_row(parameter: str, checkpoint: dict, bad_threshold: float) 
         "worst_mean": round(min(means.values()), 4),
         "verdict": verdict_for_parameter(values, scores, bad_threshold),
         "distinct_values": len({format_value(value) for value in values}),
+        "pruning_from_to": pruning_for_parameter(parameter, len({format_value(value) for value in values})),
     }
 
 
@@ -90,7 +120,7 @@ def draw_table_page(pdf: PdfPages, page_rows: pd.DataFrame, title: str) -> None:
     axis.axis("off")
     axis.set_title(title, fontsize=13)
     table = axis.table(
-        cellText=page_rows.astype(str).to_numpy().tolist(),
+        cellText=[[wrap_cell_text(value) for value in row] for row in page_rows.astype(str).to_numpy().tolist()],
         colLabels=list(page_rows.columns),
         loc="center",
         cellLoc="left",

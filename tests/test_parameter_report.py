@@ -12,7 +12,7 @@ def write_checkpoint(path):
             {"estimator__use_ema": True, "estimator__branch_units": 100},
             {"estimator__use_ema": False, "estimator__branch_units": 800},
         ],
-        "y_obs": [0.80, 0.50, 0.60, 0.75],
+        "y_obs": [-0.80, -0.50, -0.60, -0.75],
     }
     path.write_text(json.dumps(checkpoint))
 
