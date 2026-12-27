@@ -5699,6 +5699,26 @@ def _save_bayes_search_checkpoint(
         warnings.warn(f"Bayes checkpoint write failed: {exc}", RuntimeWarning)
 
 
+
+def clip_seed_to_evolutionary_space(seed, space, rng):
+    """Copy a Bayes candidate into the pruned evolutionary space."""
+    clipped = {}
+    for key, descriptor in space.items():
+        value = seed.get(key) if isinstance(seed, Mapping) else None
+        choices = getattr(descriptor, "choices", None)
+        if choices is not None:
+            if isinstance(value, list):
+                value = tuple(value)
+            clipped[key] = value if value in choices else descriptor.sample(rng)
+        elif hasattr(descriptor, "lower") and hasattr(descriptor, "upper"):
+            try:
+                clipped[key] = type(descriptor.lower)(min(max(value, descriptor.lower), descriptor.upper))
+            except (TypeError, ValueError):
+                clipped[key] = descriptor.sample(rng)
+        else:
+            clipped[key] = value if value is not None else descriptor.sample(rng)
+    return clipped
+
 class MultiBranchGASearchCV(BaseGASearchCV):
     """Genetic / Evolutionary hyperparameter search with hierarchical inactive-parameter caching."""
 
@@ -5724,8 +5744,10 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         crossover_probability: Optional[float] = None,
         mutation_probability: Optional[float] = None,
         return_train_score: bool = True,
+        initial_population: Optional[Sequence[Mapping[str, Any]]] = None,
     ):
         self.estimator = estimator
+        self.initial_population = initial_population
         self.param_space = param_space if param_space is not None else param_grid
         self.param_grid = param_grid
         self.cv = cv
@@ -5776,7 +5798,12 @@ class MultiBranchGASearchCV(BaseGASearchCV):
 
         pop_size = max(2, int(self.population_size))
         n_gen = max(0, int(self.generations))
-        population = [self._sample_individual(space, rng) for _ in range(pop_size)]
+        seeds = list(self.initial_population or [])
+        population = [clip_seed_to_evolutionary_space(seed, space, rng) for seed in seeds[:pop_size]]
+        while len(population) < pop_size:
+            population.append(self._sample_individual(space, rng))
+        if self.verbose and seeds:
+            print(f"[GA] seeded {len(population[:len(seeds)])} initial individuals from Bayes candidates", flush=True)
         gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
         gpu_workers, parallel_folds, parallel_candidates = _gpu_parallel_plan(
             self.n_jobs, gpu_count, len(cv_splits))
