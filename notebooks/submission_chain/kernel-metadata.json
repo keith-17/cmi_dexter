@@ -1,0 +1,22 @@
+{
+    "id": "keithmarange/multibranch-bayes-submission",
+    "title": "multibranch bayes submission",
+    "code_file": "multibranch-bayes-submission.ipynb",
+    "language": "python",
+    "kernel_type": "notebook",
+    "is_private": true,
+    "enable_gpu": true,
+    "enable_tpu": false,
+    "enable_internet": true,
+    "dataset_sources": [
+        "keithmarange/geminiargonmultibranch"
+    ],
+    "kernel_sources": [
+        "keithmarange/multibranch-is-retep",
+        "packagemanager/pm-139637907-at-12-27-2026-20-15-53"
+    ],
+    "competition_sources": [
+        "cmi-detect-behavior-with-sensor-data"
+    ],
+    "machine_shape": "NvidiaTeslaT4"
+}
