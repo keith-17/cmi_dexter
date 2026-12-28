@@ -5563,6 +5563,7 @@ def _evaluate_cv_fold(
     device: Optional[str],
 ) -> float:
     train_idx, val_idx = split
+    model = None
     try:
         if device and torch.cuda.is_available():
             torch.cuda.set_device(device)
@@ -5594,6 +5595,15 @@ def _evaluate_cv_fold(
         print(f"[Candidate failure] fold evaluation failed: {type(exc).__name__}: {exc}", flush=True)
         warnings.warn(f"Fold evaluation failed: {exc}", RuntimeWarning)
         return float(error_score)
+    finally:
+        # Bayes v40 kernel died (no Python traceback, candidate 13 epoch 2)
+        # after 12 candidates with augmentation opened and 2 folds in
+        # parallel: release the fold model and cached GPU/RAM allocations
+        # before the next candidate instead of letting them accumulate.
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 def _evaluate_candidate_cv(
