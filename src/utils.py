@@ -5508,6 +5508,8 @@ def _finalize_search_results(
     all_times: List[float],
     X: pd.DataFrame,
     y: Any,
+    all_fold_times: Optional[List[List[float]]] = None,
+    all_fold_budget_stopped: Optional[List[List[bool]]] = None,
 ):
     """Populate ``cv_results_``, select the best candidate index/score/params, and refit if requested."""
     mean_scores = np.array([float(np.mean(s)) for s in all_fold_scores], dtype=float)
@@ -5524,6 +5526,24 @@ def _finalize_search_results(
     for split_i in range(n_splits):
         search.cv_results_[f"split{split_i}_test_score"] = np.array(
             [s[split_i] for s in all_fold_scores], dtype=float,
+        )
+    # Per-fold runtimes for the fold-time distribution visualisation.
+    # Candidates restored from an old checkpoint carry NaN fold times
+    # (never recorded); the plot ignores non-finite entries.
+    if all_fold_times is None:
+        all_fold_times = [[float("nan")] * len(scores) for scores in all_fold_scores]
+    if all_fold_budget_stopped is None:
+        all_fold_budget_stopped = [[False] * len(scores) for scores in all_fold_scores]
+    search.cv_results_["fold_times"] = all_fold_times
+    search.cv_results_["fold_budget_stopped"] = all_fold_budget_stopped
+    for split_i in range(n_splits):
+        search.cv_results_[f"split{split_i}_fit_time"] = np.array(
+            [times[split_i] if split_i < len(times) else float("nan")
+             for times in all_fold_times], dtype=float,
+        )
+        search.cv_results_[f"split{split_i}_budget_stopped"] = np.array(
+            [bool(flags[split_i]) if split_i < len(flags) else False
+             for flags in all_fold_budget_stopped], dtype=bool,
         )
 
     if callable(search.refit):
@@ -5552,6 +5572,18 @@ def _gpu_parallel_plan(n_jobs: int, gpu_count: int, n_splits: int) -> Tuple[int,
     )
 
 
+def _model_budget_stopped(model: Any) -> bool:
+    """True when the fitted estimator (or pipeline step) hit its time budget."""
+    if model is None:
+        return False
+    if bool(getattr(model, "timed_out_", False)):
+        return True
+    named_steps = getattr(model, "named_steps", None)
+    if isinstance(named_steps, dict):
+        return any(bool(getattr(step, "timed_out_", False)) for step in named_steps.values())
+    return False
+
+
 def _evaluate_cv_fold(
     estimator: Any,
     params: Mapping[str, Any],
@@ -5561,9 +5593,10 @@ def _evaluate_cv_fold(
     scorer: Any,
     error_score: float,
     device: Optional[str],
-) -> float:
+) -> Tuple[float, float, bool]:
     train_idx, val_idx = split
     model = None
+    fold_started = time.monotonic()
     try:
         if device and torch.cuda.is_available():
             torch.cuda.set_device(device)
@@ -5583,18 +5616,19 @@ def _evaluate_cv_fold(
                     pass
         model.fit(X_tr, y_tr)
         score = float(scorer(model, X_va, y_va))
+        budget_stopped = _model_budget_stopped(model)
         if score < 0 and "Timeout" in str(getattr(model, "fit_error_", "")):
-            return 0.0
-        return score
+            return 0.0, time.monotonic() - fold_started, True
+        return score, time.monotonic() - fold_started, budget_stopped
     except TimeoutError as exc:
         warnings.warn(f"Fold timed out, penalised valid score 0.0: {exc}", RuntimeWarning)
-        return 0.0
+        return 0.0, time.monotonic() - fold_started, True
     except Exception as exc:
         # print as well as warn: notebook warning filters must not hide the
         # reason a candidate scored error_score (v35: 33 silent -1s).
         print(f"[Candidate failure] fold evaluation failed: {type(exc).__name__}: {exc}", flush=True)
         warnings.warn(f"Fold evaluation failed: {exc}", RuntimeWarning)
-        return float(error_score)
+        return float(error_score), time.monotonic() - fold_started, _model_budget_stopped(model)
     finally:
         # Bayes v40 kernel died (no Python traceback, candidate 13 epoch 2)
         # after 12 candidates with augmentation opened and 2 folds in
@@ -5618,14 +5652,15 @@ def _evaluate_candidate_cv(
     device_override: Optional[str] = None,
     fold_splits: Optional[Sequence[Tuple[np.ndarray, np.ndarray]]] = None,
     fold_devices: Optional[Sequence[str]] = None,
-) -> Tuple[List[float], float]:
+) -> Tuple[List[float], float, List[float], List[bool]]:
     decoded = _decode_skopt_params(params)
     splits = list(fold_splits) if fold_splits is not None else list(cv.split(X, y, groups))
     err = candidate_error(decoded, base_params=estimator.get_params(deep=True))
     if err is not None:
         print(f"Candidate skipped: invalid before CV ({err})", flush=True)
         warnings.warn(f"Candidate skipped: invalid before CV ({err})", RuntimeWarning)
-        return [float(error_score)] * len(splits), 0.0
+        return ([float(error_score)] * len(splits), 0.0,
+                [float("nan")] * len(splits), [False] * len(splits))
 
     t0 = time.time()
     scorer = scoring if callable(scoring) else candidate_score
@@ -5641,16 +5676,19 @@ def _evaluate_candidate_cv(
                 )
                 for i, split in enumerate(splits)
             ]
-            fold_scores = [future.result() for future in futures]
+            fold_results = [future.result() for future in futures]
     else:
-        fold_scores = [
+        fold_results = [
             _evaluate_cv_fold(estimator, decoded, X, y, split, scorer, error_score, device_override)
             for split in splits
         ]
-    return fold_scores, time.time() - t0
+    fold_scores = [result[0] for result in fold_results]
+    fold_times = [float(result[1]) for result in fold_results]
+    fold_budget_stopped = [bool(result[2]) for result in fold_results]
+    return fold_scores, time.time() - t0, fold_times, fold_budget_stopped
 
 
-def _evaluate_grid_candidate(task: Tuple[Any, ...]) -> Tuple[List[float], float]:
+def _evaluate_grid_candidate(task: Tuple[Any, ...]) -> Tuple[List[float], float, List[float], List[bool]]:
     (
         estimator, params, X, y, groups, cv, scoring, error_score,
         fold_splits, fold_devices, device_override,
@@ -5664,7 +5702,7 @@ def _evaluate_grid_candidate(task: Tuple[Any, ...]) -> Tuple[List[float], float]
     )
 
 
-def _evaluate_bayes_candidate_thread(task: Tuple[Any, ...]) -> Tuple[List[float], float]:
+def _evaluate_bayes_candidate_thread(task: Tuple[Any, ...]) -> Tuple[List[float], float, List[float], List[bool]]:
     estimator, decoded, device, X, y, groups, cv, scoring, error_score, fold_splits = task
     try:
         if torch.cuda.is_available():
@@ -5678,7 +5716,8 @@ def _evaluate_bayes_candidate_thread(task: Tuple[Any, ...]) -> Tuple[List[float]
         )
     except Exception as exc:
         warnings.warn(f"Parallel candidate failed ({exc}); penalised valid score", RuntimeWarning)
-        return [0.0] * len(fold_splits), 0.0
+        return ([0.0] * len(fold_splits), 0.0,
+                [float("nan")] * len(fold_splits), [False] * len(fold_splits))
 
 
 def _save_bayes_search_checkpoint(
@@ -5840,14 +5879,16 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             parallel_axis = "folds" if parallel_folds else "candidates" if parallel_candidates else "serially"
             print(f"[GA] evaluating {parallel_axis} with {worker_label}", flush=True)
 
-        cache: Dict[str, Tuple[List[float], float]] = {}
+        cache: Dict[str, Tuple[List[float], float, List[float], List[bool]]] = {}
         all_params: List[Dict[str, Any]] = []
         all_fold_scores: List[List[float]] = []
         all_times: List[float] = []
+        all_fold_times: List[List[float]] = []
+        all_fold_budget_stopped: List[List[bool]] = []
 
         def evaluate_pop(pop: List[Dict[str, Any]], gen_idx: int) -> List[float]:
             pending: Dict[str, Tuple[Dict[str, Any], List[int]]] = {}
-            results: List[Optional[Tuple[List[float], float]]] = [None] * len(pop)
+            results: List[Optional[Tuple[List[float], float, List[float], List[bool]]]] = [None] * len(pop)
             cache_hits = [False] * len(pop)
             for cand_idx, cand in enumerate(pop, start=1):
                 sig = _canonical_candidate_key(cand, base_params=base_params)
@@ -5869,7 +5910,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     )
 
             pending_items = list(pending.items())
-            evaluated: List[Tuple[List[float], float]] = []
+            evaluated: List[Tuple[List[float], float, List[float], List[bool]]] = []
             if parallel_candidates and pending_items:
                 from concurrent.futures import ThreadPoolExecutor
 
@@ -5905,11 +5946,19 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             for cand_idx, (cand, result, cached_hit) in enumerate(zip(pop, results, cache_hits), start=1):
                 if result is None:
                     raise RuntimeError("Evolutionary candidate evaluation produced no result")
-                fold_scores, elapsed = result
+                fold_scores, elapsed, fold_times, fold_budget_stopped = result
                 decoded = _decode_skopt_params(cand)
                 all_params.append(decoded)
                 all_fold_scores.append(fold_scores)
                 all_times.append(elapsed)
+                # Cached elites were not re-evaluated this generation;
+                # NaN keeps the fold-time graph counting each real fold once.
+                if cached_hit:
+                    all_fold_times.append([float("nan")] * len(fold_times))
+                    all_fold_budget_stopped.append([False] * len(fold_times))
+                else:
+                    all_fold_times.append(fold_times)
+                    all_fold_budget_stopped.append(fold_budget_stopped)
                 mean_sc = float(np.mean(fold_scores))
                 means.append(mean_sc)
                 if self.verbose and int(self.verbose) > 0:
@@ -5940,7 +5989,11 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             population = next_pop
             fitness = evaluate_pop(population, gen_i)
 
-        return _finalize_search_results(self, all_params, all_fold_scores, all_times, X, y)
+        return _finalize_search_results(
+            self, all_params, all_fold_scores, all_times, X, y,
+            all_fold_times=all_fold_times,
+            all_fold_budget_stopped=all_fold_budget_stopped,
+        )
 
 # Inherits predict / predict_proba / score from BaseSearchCV via BaseGASearchCV
 GASearchCV = MultiBranchGASearchCV
@@ -6098,7 +6151,7 @@ class MultiBranchSearchCV(BaseSearchCV):
         devices = tuple(f"cuda:{i}" for i in range(gpu_workers)) if gpu_count else ()
         error_score = -1.0 if self.error_score == "raise" else float(self.error_score)
         fold_devices = devices if parallel_folds else None
-        results: List[Tuple[List[float], float]] = []
+        results: List[Tuple[List[float], float, List[float], List[bool]]] = []
 
         if parallel_candidates:
             from concurrent.futures import ThreadPoolExecutor
@@ -6124,11 +6177,17 @@ class MultiBranchSearchCV(BaseSearchCV):
             ]
             results = [_evaluate_grid_candidate(task) for task in tasks]
 
-        all_fold_scores = [scores for scores, _ in results]
-        all_times = [elapsed for _, elapsed in results]
+        all_fold_scores = [result[0] for result in results]
+        all_times = [result[1] for result in results]
+        all_fold_times = [result[2] for result in results]
+        all_fold_budget_stopped = [result[3] for result in results]
         if self.verbose and int(self.verbose) > 0:
             print(f"[Grid] evaluated {len(all_params)} candidates using {gpu_workers} GPU worker(s)", flush=True)
-        return _finalize_search_results(self, all_params, all_fold_scores, all_times, X, y)
+        return _finalize_search_results(
+            self, all_params, all_fold_scores, all_times, X, y,
+            all_fold_times=all_fold_times,
+            all_fold_budget_stopped=all_fold_budget_stopped,
+        )
 
     def fit(self, X: pd.DataFrame, y: Any, groups: Optional[Any] = None):
         if self.search_mode == "grid":
@@ -6184,10 +6243,12 @@ class MultiBranchSearchCV(BaseSearchCV):
             opt_kwargs.setdefault("n_initial_points", 0)  # resumed points are the initial design
         opt = Optimizer(dimensions, **opt_kwargs)
 
-        cache: Dict[str, Tuple[List[float], float]] = {}
+        cache: Dict[str, Tuple[List[float], float, List[float], List[bool]]] = {}
         all_params: List[Dict[str, Any]] = []
         all_fold_scores: List[List[float]] = []
         all_times: List[float] = []
+        all_fold_times: List[List[float]] = []
+        all_fold_budget_stopped: List[List[bool]] = []
         x_obs: List[List[Any]] = []
         y_obs: List[float] = []
         seen_sigs: set = set()
@@ -6196,11 +6257,16 @@ class MultiBranchSearchCV(BaseSearchCV):
             opt.tell(xp, yp)
             x_obs.append(xp); y_obs.append(yp); all_params.append(params)
             all_fold_scores.append(fold_scores); all_times.append(elapsed)
+            # Checkpoint rows predate per-fold timing: unknown, not zero.
+            all_fold_times.append([float("nan")] * len(fold_scores))
+            all_fold_budget_stopped.append([False] * len(fold_scores))
             sig = _canonical_candidate_key(params, base_params=base_params)
             seen_sigs.add(sig)
             score_by_sig[sig] = float(np.mean(fold_scores))
             if float(np.mean(fold_scores)) > err_sc:  # never cache failures
-                cache[sig] = (fold_scores, elapsed)
+                cache[sig] = (fold_scores, elapsed,
+                              [float("nan")] * len(fold_scores),
+                              [False] * len(fold_scores))
         done = len(x_obs)
         if done and self.verbose and int(self.verbose) > 0:
             print(f"[Bayes resume] {done} candidates restored from {ckpt}", flush=True)
@@ -6299,7 +6365,8 @@ class MultiBranchSearchCV(BaseSearchCV):
                             fold_devices=devices if parallel_folds else None)
                         for decoded in decoded_batch
                     ]
-                for xp, decoded, sig, (fold_scores, elapsed) in zip(points, decoded_batch, sigs, results):
+                for xp, decoded, sig, result in zip(points, decoded_batch, sigs, results):
+                    fold_scores, elapsed, fold_times, fold_budget_stopped = result
                     mean_sc = float(np.mean(fold_scores))
                     if mean_sc <= err_sc:
                         print(f"[Bayes failure] candidate {done + 1}/{total_iters} scored "
@@ -6310,12 +6377,14 @@ class MultiBranchSearchCV(BaseSearchCV):
                     seen_sigs.add(sig)
                     score_by_sig[sig] = mean_sc
                     if mean_sc > err_sc:  # never cache failures
-                        cache[sig] = (fold_scores, elapsed)
+                        cache[sig] = result
                     x_obs.append([_encode_skopt_item(v) if not isinstance(v, (int, float, str, bool, type(None))) else v for v in xp])
                     y_obs.append(-mean_sc)
                     all_params.append(decoded)
                     all_fold_scores.append(fold_scores)
                     all_times.append(elapsed)
+                    all_fold_times.append(fold_times)
+                    all_fold_budget_stopped.append(fold_budget_stopped)
                     done += 1
                     _save_bayes_search_checkpoint(
                         ckpt, keys, x_obs, y_obs, all_params, all_fold_scores,
@@ -6329,7 +6398,11 @@ class MultiBranchSearchCV(BaseSearchCV):
             self.invalid_proposal_count_ = invalid_rejected
             self.duplicate_proposal_count_ = duplicate_rejected
         self.x_obs_, self.y_obs_ = x_obs, y_obs
-        return _finalize_search_results(self, all_params, all_fold_scores, all_times, X, y)
+        return _finalize_search_results(
+            self, all_params, all_fold_scores, all_times, X, y,
+            all_fold_times=all_fold_times,
+            all_fold_budget_stopped=all_fold_budget_stopped,
+        )
 
 HierarchicalBayesSearchCV = MultiBranchSearchCV
 

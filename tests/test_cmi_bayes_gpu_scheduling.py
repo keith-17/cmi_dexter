@@ -86,7 +86,7 @@ class BayesGpuSchedulingTests(unittest.TestCase):
         ]
 
         with patch.object(utils, "candidate_error", return_value=None):
-            scores, _ = utils._evaluate_candidate_cv(
+            scores, _, fold_times, fold_budget_stopped = utils._evaluate_candidate_cv(
                 _ConcurrentFoldEstimator(), {}, X, y, None, None,
                 _constant_score,
                 fold_splits=splits,
@@ -94,6 +94,8 @@ class BayesGpuSchedulingTests(unittest.TestCase):
             )
 
         self.assertEqual(scores, [0.5, 0.5])
+        self.assertEqual(len(fold_times), 2)
+        self.assertEqual(fold_budget_stopped, [False, False])
         self.assertEqual(_ConcurrentFoldEstimator.max_active, 2)
 
     def test_grid_search_assigns_one_fold_candidate_to_each_available_gpu(self):
