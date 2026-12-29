@@ -5710,6 +5710,23 @@ def _save_bayes_search_checkpoint(
 
 
 
+def format_evolution_candidate_parameters(
+    generation: int,
+    generations: int,
+    candidate_index: int,
+    population_size: int,
+    candidate_params: Mapping[str, Any],
+) -> str:
+    """One greppable log line naming a GA candidate and all its parameters."""
+    decoded_params = _decode_skopt_params(candidate_params)
+    architecture = decoded_params.get("estimator__arch", decoded_params.get("arch"))
+    candidate_name = f" | {architecture}" if architecture is not None else ""
+    return (
+        f"[GA gen {generation}/{generations} | cand {candidate_index}/{population_size}"
+        f"{candidate_name}] params={json.dumps(decoded_params, default=str)}"
+    )
+
+
 def clip_seed_to_evolutionary_space(seed, space, rng):
     """Copy a Bayes candidate into the pruned evolutionary space."""
     clipped = {}
@@ -5842,6 +5859,14 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     cache_hits[cand_idx - 1] = True
                 else:
                     pending[sig] = (cand, [cand_idx - 1])
+
+            if self.verbose and int(self.verbose) > 0:
+                for cand_idx, cand in enumerate(pop, start=1):
+                    print(
+                        format_evolution_candidate_parameters(
+                            gen_idx, n_gen, cand_idx, len(pop), cand),
+                        flush=True,
+                    )
 
             pending_items = list(pending.items())
             evaluated: List[Tuple[List[float], float]] = []
