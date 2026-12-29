@@ -135,6 +135,16 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                 'estimator__static_layers': 'EInt(1, 2)',
                 'estimator__attention_heads': 'EInt(1, 4)',
                 'estimator__attention_units': 'EInt(16, 256)',
+                # Keith 29 Dec: evolution regularisation/batch genes opened;
+                # Bayes/grid keep fixed values. Weight decay log-uniform
+                # excludes 0 itself (lower bound 1e-6, aggressive upper 0.1).
+                'estimator__dropout': 'EFloat(0.0, 0.6)',
+                'estimator__branch_dropout': 'EFloat(0.0, 0.6)',
+                'estimator__conv_dropout': 'EFloat(0.0, 0.6)',
+                'estimator__static_dropout': 'EFloat(0.0, 0.6)',
+                'estimator__fusion_dropout': 'EFloat(0.0, 0.6)',
+                'estimator__weight_decay': "EFloat(1e-06, 0.1, prior='log-uniform')",
+                'estimator__batch_size': 'ECat([32, 64, 128])',
             }
             if key in intentional_evo_splits:
                 self.assertEqual(ast.unparse(evo[key]), intentional_evo_splits[key], key)
