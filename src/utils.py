@@ -4046,18 +4046,17 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
     def _fit_impl(self, X: pd.DataFrame, y: Any):
         self.validate()
-        t_start = time.monotonic()
+        fit_started_at = time.monotonic()
+        # max_candidate_seconds is the training budget. It starts only after
+        # train/validation extraction, featurisation and scaling below;
+        # augmentation, model setup, pretraining, training epochs and
+        # validation epochs are inside it. Extraction has no separate cap.
         budget = float(self.max_candidate_seconds) if self.max_candidate_seconds is not None else None
-
         self.timed_out_ = False
-        def _budget_exceeded() -> bool:
-            return budget is not None and (time.monotonic() - t_start) > budget
-        def _check_budget(stage: str):
-            # Point 1: never raise on timeout. Extraction overrunning the cap
-            # still proceeds to train >=1 epoch, then breaks and scores the
-            # best epoch reached instead of error_score=-1.
-            if _budget_exceeded():
-                self.timed_out_ = True
+        self.extraction_seconds_ = 0.0
+        self.training_budget_seconds_ = budget
+        self.training_budget_elapsed_seconds_ = 0.0
+        self.total_fit_seconds_ = 0.0
 
         seed = int(self.random_state or 42)
         rng = np.random.default_rng(seed)
@@ -4098,11 +4097,9 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     self._composite_to_primary_ = np.asarray(prim_idx, dtype=np.int64)
         n_train_classes = len(train_le.classes_)
 
-        _t_extract = time.monotonic()  # point 22
+        extraction_started_at = time.monotonic()  # point 22
         raw_fit = self.extractor_.raw_chunks(X_fit)
-        _check_budget("raw_chunks")
         feat_fit = self.extractor_.featurize(raw_fit)
-        _check_budget("featurize")
         self.extractor_.fit_scalers(feat_fit)
         train_chunks = self.extractor_.scale(feat_fit)
 
@@ -4126,7 +4123,23 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.static_feature_names_ = list(self.extractor_.static_names_)
         self.feature_manifest_ = getattr(self.extractor_, "feature_manifest_", None)
 
-        # Augment training chunks if enabled and recompute static features on augmented signals
+        # Validation extraction is also outside the training budget. Do it
+        # before augmentation so the budget boundary is unambiguous.
+        val_chunks = self.extractor_.transform_chunks(X_val) if len(X_val) else None
+        self.extraction_seconds_ = time.monotonic() - extraction_started_at  # point 22
+
+        budget_started_at = time.monotonic()
+        if self.verbose and int(self.verbose) > 0:
+            budget_text = f"{budget:.0f}s" if budget is not None else "none"
+            print(
+                f"  [budget] t_extract={self.extraction_seconds_:.1f}s excluded; "
+                f"training budget={budget_text} starts now "
+                f"(augmentation/setup/pretraining/train/val inside)",
+                flush=True,
+            )
+
+        # Augmentation is inside the training budget, including featurising
+        # and scaling each augmented replica.
         if self.augmentor_.enabled():
             replicas = [train_chunks]
             for _ in range(int(self.augmentor_.n_copies)):
@@ -4134,9 +4147,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 aug_feat = self.extractor_.featurize(aug_raw)
                 replicas.append(self.extractor_.scale(aug_feat))
             train_chunks = _concat_chunk_dicts(replicas)
-
-        val_chunks = self.extractor_.transform_chunks(X_val) if len(X_val) else None
-        self.extraction_seconds_ = time.monotonic() - _t_extract  # point 22
 
         y_train_win = train_le.transform(
             pd.Series(train_chunks["sequence_ids"].astype(str)).map(y_fit_train_seq).to_numpy()
@@ -4235,7 +4245,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             )
 
         self.history_ = {"loss": [], "val_loss": [], "accuracy": [], "val_accuracy": [],
-                         "extract_seconds": [], "train_seconds": [], "val_seconds": []}  # point 22
+                         "extract_seconds": [], "train_seconds": [], "val_seconds": [],
+                         "budget_seconds": []}  # point 22
         scaler = _grad_scaler(self.device_)  # point 2
         if torch.cuda.is_available():
             torch.backends.cudnn.benchmark = True  # point 9
@@ -4260,15 +4271,21 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         win_phase_target = np.clip(win_starts_arr / seq_durs_arr, 0.0, 1.0)
 
         for epoch in range(1, total_epochs + 1):
+            budget_elapsed = time.monotonic() - budget_started_at
             if epoch > 1 and budget is not None and (
-                    _budget_exceeded()
-                    or (time.monotonic() - t_start) + 1.1 * getattr(self, "_last_epoch_seconds_", 0.0) > budget):
-                # End-of-epoch estimate + 10% safety margin (DeepSeek): stop
-                # before starting an epoch that would overrun the cap.
+                    budget_elapsed > budget
+                    or budget_elapsed + 1.1 * getattr(self, "_last_epoch_seconds_", 0.0) > budget):
+                # End-of-epoch estimate + 10% safety margin: stop before
+                # starting an epoch that would overrun the training cap.
+                # Epoch 1 always runs, even if augmentation/setup alone
+                # exceeded the budget, so the candidate still scores.
                 self.timed_out_ = True
+                self.training_budget_elapsed_seconds_ = float(budget_elapsed)
                 if self.verbose and int(self.verbose) > 0:
-                    print(f"  [timeout] budget {budget:.0f}s hit before epoch {epoch}; "
-                          f"stopping after epoch {epoch - 1} (point 1)", flush=True)
+                    print(f"  [timeout] training budget {budget:.0f}s hit before epoch {epoch}; "
+                          f"t_extract={self.extraction_seconds_:.1f}s excluded, "
+                          f"t_budget={budget_elapsed:.1f}s; stopping after epoch {epoch - 1}",
+                          flush=True)
                 break
             _t_epoch = time.monotonic(); _t_epoch_pc = time.perf_counter()
             self.model_.train()
@@ -4355,7 +4372,6 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             if torch.cuda.is_available():
                 torch.cuda.synchronize(self.device_)  # timing boundary only
             _train_seconds = time.perf_counter() - _t_epoch_pc  # point 22 (excl. val)
-            self._last_epoch_seconds_ = _train_seconds
             train_loss = float(epoch_loss_t.item()) / max(1, total)  # once/epoch
             train_acc = int(correct_t.item()) / max(1, total)
             _t_val = time.monotonic(); _t_val_pc = time.perf_counter()
@@ -4366,6 +4382,9 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             if torch.cuda.is_available():
                 torch.cuda.synchronize(self.device_)
             _val_seconds = time.perf_counter() - _t_val_pc  # point 22
+            self._last_epoch_seconds_ = _train_seconds + _val_seconds
+            budget_elapsed = time.monotonic() - budget_started_at
+            self.training_budget_elapsed_seconds_ = float(budget_elapsed)
 
             self.history_["loss"].append(float(train_loss))
             self.history_["val_loss"].append(float(val_loss))
@@ -4374,13 +4393,16 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             self.history_["extract_seconds"].append(float(getattr(self, "extraction_seconds_", 0.0)) if epoch == 1 else 0.0)
             self.history_["train_seconds"].append(float(_train_seconds))
             self.history_["val_seconds"].append(float(_val_seconds))
+            self.history_["budget_seconds"].append(float(budget_elapsed))
 
             if self.verbose and int(self.verbose) > 0:
+                budget_text = f"{budget:.0f}s" if budget is not None else "none"
                 print(
                     f"  [epoch {epoch}/{total_epochs}] loss={train_loss:.4f} acc={train_acc:.4f} | "
                     f"val_loss={val_loss:.4f} val_acc={val_acc:.4f} | "
-                    f"t_extract={self.history_['extract_seconds'][-1]:.1f}s "
-                    f"t_train={_train_seconds:.1f}s t_val={_val_seconds:.1f}s",
+                    f"t_extract={self.extraction_seconds_:.1f}s excluded "
+                    f"t_train={_train_seconds:.1f}s t_val={_val_seconds:.1f}s "
+                    f"t_budget={budget_elapsed:.1f}s/{budget_text}",
                     flush=True,
                 )
 
@@ -4401,6 +4423,10 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     break
 
         self.epochs_run_ = len(self.history_["loss"])
+        self.training_budget_elapsed_seconds_ = float(time.monotonic() - budget_started_at)
+        if budget is not None and self.training_budget_elapsed_seconds_ > budget:
+            self.timed_out_ = True
+        self.total_fit_seconds_ = float(time.monotonic() - fit_started_at)
         if self.restore_best_weights and best_state is not None:
             self.model_.load_state_dict({k: v.to(self.device_) for k, v in best_state.items()})
         elif ema_state is not None:
@@ -8093,8 +8119,11 @@ class TabularMultiModalClassifier(BaseSequenceClassifier):
     def fit(self, X: pd.DataFrame, y: Any):
         self.fit_failed_ = False
         self.fit_error_ = None
-        t0 = time.monotonic()
+        self.timed_out_ = False
+        self.extraction_seconds_ = 0.0
         budget = float(self.max_candidate_seconds) if self.max_candidate_seconds is not None else None
+        self.training_budget_seconds_ = budget
+        self.training_budget_elapsed_seconds_ = 0.0
         try:
             ext = clone(self.extractor) if self.extractor is not None else MultiModalSequenceExtractor(signal_descriptors=SignalDescriptorOptions())
             if ext.signal_descriptors is None:
@@ -8111,31 +8140,34 @@ class TabularMultiModalClassifier(BaseSequenceClassifier):
             if len(self.classes_) < 2:
                 raise InvalidParams("Need >= 2 classes")
 
+            extraction_started_at = time.monotonic()
             raw = ext.raw_chunks(X)
-            if budget is not None and (time.monotonic() - t0) > budget:
-                raise TimeoutError(f"Exceeded max_candidate_seconds={budget:.1f}s during raw_chunks")
             feat = ext.featurize(raw)
-            if budget is not None and (time.monotonic() - t0) > budget:
-                raise TimeoutError(f"Exceeded max_candidate_seconds={budget:.1f}s during featurize")
             ext.fit_scalers(feat)
             scaled = ext.scale(feat)
             X_tab = self._chunks_to_sequence_matrix(scaled, seq_order)
+            self.extraction_seconds_ = float(time.monotonic() - extraction_started_at)
             y_enc = self.le_.transform(labels.to_numpy())
 
+            budget_started_at = time.monotonic()
             est = clone(self.estimator)
             if budget is not None:
-                rem = budget - (time.monotonic() - t0)
-                if rem <= 1.0:
-                    raise TimeoutError(f"Exceeded max_candidate_seconds={budget:.1f}s before estimator fit")
                 from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
                 with ThreadPoolExecutor(max_workers=1) as ex:
                     fut = ex.submit(est.fit, X_tab, y_enc)
                     try:
-                        fut.result(timeout=rem)
+                        fut.result(timeout=budget)
                     except _FutTimeout as exc:
-                        raise TimeoutError(f"Estimator fit exceeded max_candidate_seconds={budget:.1f}s") from exc
+                        self.timed_out_ = True
+                        raise TimeoutError(
+                            f"Estimator fit exceeded training budget "
+                            f"max_candidate_seconds={budget:.1f}s "
+                            f"(t_extract={self.extraction_seconds_:.1f}s excluded)"
+                        ) from exc
             else:
                 est.fit(X_tab, y_enc)
+            self.training_budget_elapsed_seconds_ = float(
+                time.monotonic() - budget_started_at)
             self.estimator_ = est
             return self
         except Exception as exc:

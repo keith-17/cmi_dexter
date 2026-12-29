@@ -169,7 +169,7 @@ def test_evolution_space_pruning_lines():
         "'estimator__arch': ECat(['Conv1d', 'se_resnet_bigru', 'modernbert_seq'])",
         "'estimator__extractor__acc_modes': ECat(['raw|jerk', 'raw|linear'])",
         "'estimator__extractor__filter_mode': ECat(['wavelet'])",
-        "'estimator__extractor__rotation_modes': ECat([None])",
+        "'estimator__extractor__rotation_modes': ECat([None, 'quaternion', 'euler|angular_velocity', 'quaternion|angular_velocity', 'quaternion|euler|angular_velocity'])",
         "'estimator__extractor__scaling_mode': ECat(['standard'])",
         "'estimator__extractor__thermal_features': ECat([True])",
         "'estimator__extractor__orientation_features': ECat([True])",
@@ -178,11 +178,11 @@ def test_evolution_space_pruning_lines():
         "'estimator__extractor__tof_spatial_features': ECat([False])",
         "'estimator__extractor__tof_temporal_features': ECat([False])",
         "'estimator__extractor__tsfel_domains': ECat([None])",
-        "'estimator__dropout': EFloat(0.0, 0.3)",
-        "'estimator__branch_dropout': EFloat(0.0, 0.45)",
-        "'estimator__conv_dropout': EFloat(0.0, 0.3)",
-        "'estimator__static_dropout': EFloat(0.0, 0.3)",
-        "'estimator__fusion_dropout': EFloat(0.0, 0.3)",
+        "'estimator__dropout': EFloat(0.0, 0.5)",
+        "'estimator__branch_dropout': EFloat(0.0, 0.5)",
+        "'estimator__conv_dropout': EFloat(0.0, 0.5)",
+        "'estimator__static_dropout': EFloat(0.0, 0.5)",
+        "'estimator__fusion_dropout': EFloat(0.0, 0.5)",
         "'estimator__learning_rate': EFloat(5e-6, 2.5e-4, prior='log-uniform')",
         "'estimator__augmentor__modality_dropout_p': ECat([0.0, 0.25])",
         "'estimator__augmentor__scaling_sigma': ECat([0.0, 0.05, 0.1])",
@@ -191,3 +191,45 @@ def test_evolution_space_pruning_lines():
         assert line in space, line
     assert "time_warp|time_shift|crop|temporal_mask|channel_drop" not in space
     assert "'jitter|noise|scaling|magnitude_warp'" in space
+
+
+def test_training_budget_starts_after_extraction_before_augmentation():
+    source = (Path(__file__).resolve().parents[1] / "src" / "utils.py").read_text()
+    fit_source = source[source.index("    def _fit_impl(self, X: pd.DataFrame, y: Any):"):]
+    fit_source = fit_source[:fit_source.index("    def _stage_chunks")]
+    extraction_done = fit_source.index("self.extraction_seconds_ = time.monotonic() - extraction_started_at")
+    budget_start = fit_source.index("budget_started_at = time.monotonic()")
+    augmentation = fit_source.index("if self.augmentor_.enabled():")
+    validation_extraction = fit_source.index("val_chunks = self.extractor_.transform_chunks(X_val)")
+    assert validation_extraction < extraction_done < budget_start < augmentation
+    assert "_check_budget" not in fit_source
+    assert "time.monotonic() - budget_started_at" in fit_source
+    assert "t_budget=" in fit_source
+    assert "self.training_budget_elapsed_seconds_" in fit_source
+
+
+def test_tabular_extraction_outside_candidate_budget(monkeypatch):
+    import time
+    from sklearn.dummy import DummyClassifier
+
+    frame = make_frame()
+    labels = frame[["sequence_id", "subject", "bfrb", "gesture"]].copy()
+    original_raw_chunks = MultiModalSequenceExtractor.raw_chunks
+
+    def slow_raw_chunks(extractor, values):
+        time.sleep(0.05)
+        return original_raw_chunks(extractor, values)
+
+    monkeypatch.setattr(MultiModalSequenceExtractor, "raw_chunks", slow_raw_chunks)
+    classifier = utils.TabularMultiModalClassifier(
+        extractor=make_extractor(),
+        estimator=DummyClassifier(strategy="prior"),
+        max_candidate_seconds=0.01,
+    )
+    classifier.fit(frame, labels)
+    assert not classifier.fit_failed_
+    assert classifier.extraction_seconds_ > 0.01
+    assert classifier.training_budget_seconds_ == 0.01
+    assert classifier.training_budget_elapsed_seconds_ < classifier.extraction_seconds_
+    assert not classifier.timed_out_
+    utils._clear_speed_cache()
