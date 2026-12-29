@@ -41,7 +41,7 @@ def test_elites_rescored_on_three_folds_and_drive_final_pick(capsys):
         param_grid={"quality": ECat([0, 1, 2, 3])},
         cv=GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42),
         scoring=_score,
-        population_size=8,
+        population_size=10,
         generations=1,
         tournament_size=2,
         mutation_probability=0.02,
@@ -76,7 +76,7 @@ def test_notebook_evolution_config():
             "".join(cell.get("source", []))
             for cell in notebook["cells"] if cell.get("cell_type") == "code"
         )
-        assert "population_size = 8" in source
+        assert "population_size = 10" in source
         assert "generations = 12" in source
         assert "tournament_size = 2" in source
         assert "mutation_probability = 0.02" in source
@@ -86,6 +86,6 @@ def test_notebook_evolution_config():
         assert "'estimator__early_stopping_patience': ECat([1])" in source
         assert "'estimator__epochs': ECat([50])" in source
         assert "'estimator__lr_scheduler_type': ECat(['cosine'])" in source
-        assert "'estimator__learning_rate': EFloat(1e-6, 6e-5" in source
+        assert "'estimator__learning_rate': EFloat(1e-6, 1e-3" in source
         # Bayes patience unchanged.
         assert "'estimator__early_stopping_patience': Categorical([5])" in source

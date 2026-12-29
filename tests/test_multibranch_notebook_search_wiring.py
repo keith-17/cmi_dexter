@@ -148,6 +148,9 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                 # Keith 29 Dec: evolution architectures opened to include cheap
                 # Conv1d and se_resnet_bigru; Bayes/grid keep the two heavy archs.
                 'estimator__arch': "ECat(['Conv1d', 'se_resnet_bigru', 'transformer_gru', 'modernbert_seq'])",
+                # Keith 29 Dec: evolution LR widened for small/Conv1d models;
+                # Bayes keeps 1e-6 to 6e-5.
+                'estimator__learning_rate': "EFloat(1e-06, 0.001, prior='log-uniform')",
             }
             if key in intentional_evo_splits:
                 self.assertEqual(ast.unparse(evo[key]), intentional_evo_splits[key], key)
