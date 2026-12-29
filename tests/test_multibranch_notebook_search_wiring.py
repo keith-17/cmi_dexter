@@ -144,7 +144,7 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                 'estimator__static_dropout': 'EFloat(0.0, 0.6)',
                 'estimator__fusion_dropout': 'EFloat(0.0, 0.6)',
                 'estimator__weight_decay': "EFloat(1e-06, 0.1, prior='log-uniform')",
-                'estimator__batch_size': 'ECat([32, 64, 128])',
+                'estimator__batch_size': 'ECat([16, 32, 64, 128])',
                 # Keith 29 Dec: evolution architectures opened to include cheap
                 # Conv1d and se_resnet_bigru; Bayes/grid keep the two heavy archs.
                 'estimator__arch': "ECat(['Conv1d', 'se_resnet_bigru', 'transformer_gru', 'modernbert_seq'])",
