@@ -83,7 +83,7 @@ def test_notebook_evolution_config():
         assert "n_splits = 1" in source
         assert "max_candidate_seconds = 300" in source
         assert "elite_reevaluation_folds = 3" in source
-        assert "'estimator__early_stopping_patience': ECat([0])" in source
+        assert "'estimator__early_stopping_patience': ECat([1])" in source
         assert "'estimator__epochs': ECat([50])" in source
         assert "'estimator__lr_scheduler_type': ECat(['cosine'])" in source
         assert "'estimator__learning_rate': EFloat(1e-6, 6e-5" in source

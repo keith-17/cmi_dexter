@@ -119,9 +119,9 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
         self.assertEqual(set(bayes), set(evo))
         for key in bayes:
             if key == 'estimator__early_stopping_patience':
-                # Keith 29 Dec: evolution patience 0 (full 50 epochs,
+                # Keith 29 Dec: evolution patience 1 (early stopping enabled, max 50 epochs,
                 # cosine LR); Bayes keeps patience 5. Intentional split.
-                self.assertEqual(ast.unparse(evo[key]), 'ECat([0])', key)
+                self.assertEqual(ast.unparse(evo[key]), 'ECat([1])', key)
                 continue
             expected = (ast.unparse(bayes[key])
                         .replace('Categorical(', 'ECat(')
