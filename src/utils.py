@@ -42,8 +42,8 @@ from torch import nn
 # 2/9: FP16 AMP on CUDA + cudnn autotune. Guarded: CPU/no-CUDA = plain FP32.
 # ---------------------------------------------------------------------------
 import contextlib as _contextlib
-import copy as _copy
 import threading as _threading
+from collections import OrderedDict as _OrderedDict
 
 if torch.cuda.is_available():
     torch.backends.cudnn.benchmark = True  # point 9
@@ -68,11 +68,17 @@ def _sanitise_fp32(t):
 
 # Point 3: module-level caches (extractors are cloned per candidate, so an
 # instance cache would never hit). Keyed by data fingerprint + extractor
-# settings; values deep-copied in/out so downstream mutation cannot poison.
-_SPEED_CACHE: Dict[str, Any] = {}
+# settings; arrays copied in/out so downstream mutation cannot poison.
+# Bounded LRU ring (29 Dec 2026): evolution v6 died RAM OOM in generation 1
+# because this cache grew by one deep copy per extractor configuration and
+# never evicted. Oldest entries now fall out past the hard entry limit;
+# a hit refreshes recency. Default 4 = raw+featurised for train+validation
+# of the current candidate configuration. Override via environment.
+_SPEED_CACHE: "_OrderedDict[str, Any]" = _OrderedDict()
 _SPEED_CACHE_LOCK = _threading.Lock()
-SPEED_CACHE_STATS = {"raw_hit": 0, "raw_miss": 0, "feat_hit": 0, "feat_miss": 0}
-CACHE_VERSION = "speed-v3-validspace-2026-12-24"  # bump invalidates all cache keys + stale Bayes checkpoints
+SPEED_CACHE_MAX_ENTRIES = max(1, int(os.environ.get("CMI_SPEED_CACHE_MAX_ENTRIES", "4")))
+SPEED_CACHE_STATS = {"raw_hit": 0, "raw_miss": 0, "feat_hit": 0, "feat_miss": 0, "evictions": 0}
+CACHE_VERSION = "speed-v4-bounded-lru-2026-12-29"  # bump invalidates all cache keys + stale Bayes checkpoints
 
 def _stable_repr(obj: Any) -> str:
     if isinstance(obj, Mapping):
@@ -101,27 +107,96 @@ def _chunks_fingerprint(chunks: Mapping[str, Any]) -> str:
     return h.hexdigest()
 
 def _copy_chunks(chunks: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy chunk arrays; share immutable metadata instead of deepcopying it.
+
+    Arrays must be copied: downstream code mutates branch/static arrays in
+    place (permutation importance, augmentation staging), so sharing them
+    would poison the cache. Metadata (channel names, rates, manifests) is
+    only read after extraction, so shallow copies are safe and avoid the
+    old per-entry deepcopy of everything.
+    """
     out = {}
     for k, v in chunks.items():
         if k == "_staged":
             continue
         if isinstance(v, dict):
-            out[k] = {kk: (vv.copy() if isinstance(vv, np.ndarray) else _copy.deepcopy(vv)) for kk, vv in v.items()}
+            out[k] = {kk: (vv.copy() if isinstance(vv, np.ndarray) else vv)
+                      for kk, vv in v.items()}
         elif isinstance(v, np.ndarray):
             out[k] = v.copy()
+        elif isinstance(v, list):
+            out[k] = list(v)
         else:
-            out[k] = _copy.deepcopy(v)
+            out[k] = v
     return out
 
 def _cache_get(key: str, kind: str):
     with _SPEED_CACHE_LOCK:
         hit = key in _SPEED_CACHE
         SPEED_CACHE_STATS[f"{kind}_{'hit' if hit else 'miss'}"] += 1
-        return _copy_chunks(_SPEED_CACHE[key]) if hit else None
+        if not hit:
+            return None
+        _SPEED_CACHE.move_to_end(key)  # LRU: a hit makes this entry newest
+        return _copy_chunks(_SPEED_CACHE[key])
 
 def _cache_put(key: str, value: Dict[str, Any]) -> None:
     with _SPEED_CACHE_LOCK:
         _SPEED_CACHE[key] = _copy_chunks(value)
+        _SPEED_CACHE.move_to_end(key)
+        while len(_SPEED_CACHE) > max(1, int(SPEED_CACHE_MAX_ENTRIES)):
+            _SPEED_CACHE.popitem(last=False)  # evict oldest (ring buffer)
+            SPEED_CACHE_STATS["evictions"] += 1
+
+def _speed_cache_size() -> int:
+    with _SPEED_CACHE_LOCK:
+        return len(_SPEED_CACHE)
+
+def _clear_speed_cache() -> None:
+    with _SPEED_CACHE_LOCK:
+        _SPEED_CACHE.clear()
+
+def _ram_status_gb() -> Tuple[Optional[float], Optional[float]]:
+    """(process peak RSS GB, system available RAM GB); None when unknown."""
+    process_gb = None
+    try:
+        import resource
+        # ru_maxrss is KiB on Linux, bytes on macOS.
+        peak = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        # Linux reports KiB (a few million for GB-scale RSS); macOS bytes.
+        process_gb = peak / (1024.0 ** 3) if peak > 100_000_000 else peak / (1024.0 ** 2)
+    except Exception:
+        process_gb = None
+    available_gb = None
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                available_gb = float(line.split()[1]) / (1024.0 ** 2)
+                break
+    except Exception:
+        available_gb = None
+    return process_gb, available_gb
+
+def _format_ram_status() -> str:
+    process_gb, available_gb = _ram_status_gb()
+    process_text = f"{process_gb:.2f}GB" if process_gb is not None else "unknown"
+    available_text = f"{available_gb:.2f}GB" if available_gb is not None else "unknown"
+    return (f"process_peak={process_text} available={available_text} "
+            f"speed_cache_entries={_speed_cache_size()}/{SPEED_CACHE_MAX_ENTRIES}")
+
+def _guard_ram_before_candidate(label: str, min_available_gb: float = 2.0) -> bool:
+    """Clear the speed cache before a candidate if free RAM is low.
+
+    Returns True when the cache was cleared. Unknown available RAM (no
+    /proc/meminfo) never clears: the bounded LRU is the primary guard.
+    """
+    _, available_gb = _ram_status_gb()
+    if available_gb is None or available_gb >= float(min_available_gb):
+        return False
+    _clear_speed_cache()
+    gc.collect()
+    print(f"[RAM guard {label}] available RAM {available_gb:.2f}GB below "
+          f"{float(min_available_gb):.2f}GB; speed cache cleared", flush=True)
+    return True
 
 # Point 16: Bayes checkpoint write/read (atomic replace).
 def _write_bayes_checkpoint(path: str, payload: Mapping[str, Any]) -> None:
@@ -5749,6 +5824,45 @@ def _save_bayes_search_checkpoint(
 
 
 
+def _save_evolution_checkpoint(
+    path: Optional[str],
+    generations_recorded: Sequence[int],
+    candidate_indices: Sequence[int],
+    all_params: Sequence[Mapping[str, Any]],
+    all_fold_scores: Sequence[Sequence[float]],
+    all_times: Sequence[float],
+    all_fold_times: Sequence[Sequence[float]],
+    random_state: int,
+) -> None:
+    """Atomically checkpoint evolution progress after every candidate.
+
+    Bayes already checkpointed per candidate; evolution did not, so the
+    v6 RAM death lost every result. Same atomic write as Bayes.
+    """
+    if not path:
+        return
+    try:
+        scores = [float(np.mean(fold_scores)) for fold_scores in all_fold_scores]
+        best_index = int(np.argmax(scores)) if scores else None
+        _write_bayes_checkpoint(path, {
+            "generations": [int(v) for v in generations_recorded],
+            "candidate_indices": [int(v) for v in candidate_indices],
+            "params": list(all_params),
+            "fold_scores": [list(v) for v in all_fold_scores],
+            "scores": scores,
+            "times": list(all_times),
+            "fold_times": [list(v) for v in all_fold_times],
+            "best_score": scores[best_index] if best_index is not None else None,
+            "best_params": dict(all_params[best_index]) if best_index is not None else None,
+            "best_generation": int(generations_recorded[best_index]) if best_index is not None else None,
+            "random_state": random_state,
+            "cache_version": CACHE_VERSION,
+            "saved_at": time.time(),
+        })
+    except Exception as exc:
+        warnings.warn(f"Evolution checkpoint write failed: {exc}", RuntimeWarning)
+
+
 def format_evolution_candidate_parameters(
     generation: int,
     generations: int,
@@ -5811,8 +5925,12 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         mutation_probability: Optional[float] = None,
         return_train_score: bool = True,
         initial_population: Optional[Sequence[Mapping[str, Any]]] = None,
+        checkpoint_path: Optional[str] = None,
+        ram_guard_min_available_gb: float = 2.0,
     ):
         self.estimator = estimator
+        self.checkpoint_path = checkpoint_path
+        self.ram_guard_min_available_gb = ram_guard_min_available_gb
         self.initial_population = initial_population
         self.param_space = param_space if param_space is not None else param_grid
         self.param_grid = param_grid
@@ -5885,6 +6003,14 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         all_times: List[float] = []
         all_fold_times: List[List[float]] = []
         all_fold_budget_stopped: List[List[bool]] = []
+        generations_recorded: List[int] = []
+        candidate_indices_recorded: List[int] = []
+        # Checkpoint after every candidate, like Bayes: a kernel death
+        # then loses at most the candidate that was running.
+        checkpoint_path = self.checkpoint_path or os.environ.get("CMI_EVOLUTION_CHECKPOINT")
+        if checkpoint_path is None and Path("/kaggle/working").exists():
+            checkpoint_path = "/kaggle/working/evolution_checkpoint.json"
+        self.checkpoint_path_ = checkpoint_path
 
         def evaluate_pop(pop: List[Dict[str, Any]], gen_idx: int) -> List[float]:
             pending: Dict[str, Tuple[Dict[str, Any], List[int]]] = {}
@@ -5910,8 +6036,11 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     )
 
             pending_items = list(pending.items())
-            evaluated: List[Tuple[List[float], float, List[float], List[bool]]] = []
             if parallel_candidates and pending_items:
+                # Single-split searches evaluate candidates in parallel;
+                # folds-parallel searches (Keith: keep two folds parallel)
+                # take the sequential-candidate path below and checkpoint
+                # as each candidate finishes.
                 from concurrent.futures import ThreadPoolExecutor
 
                 with ThreadPoolExecutor(max_workers=min(gpu_workers, len(pending_items))) as executor:
@@ -5926,49 +6055,96 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                         for index, (_, (cand, _)) in enumerate(pending_items)
                     ]
                     evaluated = [future.result() for future in futures]
+                for (sig, (_, indices)), result in zip(pending_items, evaluated):
+                    if float(np.mean(result[0])) > float(self.error_score):  # never cache failures
+                        cache[sig] = result
+                    for index in indices:
+                        results[index] = result
             else:
-                for _, (cand, _) in pending_items:
-                    evaluated.append(_evaluate_candidate_cv(
+                for sig, (cand, indices) in pending_items:
+                    first_index = indices[0]
+                    _guard_ram_before_candidate(
+                        f"gen {gen_idx}/{n_gen} cand {first_index + 1}/{len(pop)}",
+                        min_available_gb=float(self.ram_guard_min_available_gb),
+                    )
+                    result = _evaluate_candidate_cv(
                         self.estimator, cand, X, y, groups, cv, self.scoring,
                         error_score=float(self.error_score),
                         device_override=devices[0] if devices and not parallel_folds else None,
                         fold_splits=cv_splits,
                         fold_devices=devices if parallel_folds else None,
-                    ))
-
-            for (sig, (_, indices)), result in zip(pending_items, evaluated):
-                if float(np.mean(result[0])) > float(self.error_score):  # never cache failures
-                    cache[sig] = result
-                for index in indices:
-                    results[index] = result
+                    )
+                    if float(np.mean(result[0])) > float(self.error_score):  # never cache failures
+                        cache[sig] = result
+                    for index in indices:
+                        results[index] = result
+                    # Record + checkpoint this candidate now, before the
+                    # next one starts. Cached positions before it record
+                    # first so all_params stays in population order.
+                    for earlier_index in range(first_index):
+                        if results[earlier_index] is not None:
+                            record_candidate(gen_idx, pop, results, cache_hits, earlier_index)
+                    record_candidate(gen_idx, pop, results, cache_hits, first_index)
 
             means: List[float] = []
-            for cand_idx, (cand, result, cached_hit) in enumerate(zip(pop, results, cache_hits), start=1):
-                if result is None:
-                    raise RuntimeError("Evolutionary candidate evaluation produced no result")
-                fold_scores, elapsed, fold_times, fold_budget_stopped = result
-                decoded = _decode_skopt_params(cand)
-                all_params.append(decoded)
-                all_fold_scores.append(fold_scores)
-                all_times.append(elapsed)
-                # Cached elites were not re-evaluated this generation;
-                # NaN keeps the fold-time graph counting each real fold once.
-                if cached_hit:
-                    all_fold_times.append([float("nan")] * len(fold_times))
-                    all_fold_budget_stopped.append([False] * len(fold_times))
-                else:
-                    all_fold_times.append(fold_times)
-                    all_fold_budget_stopped.append(fold_budget_stopped)
-                mean_sc = float(np.mean(fold_scores))
+            for cand_idx in range(1, len(pop) + 1):
+                mean_sc = record_candidate(gen_idx, pop, results, cache_hits, cand_idx - 1)
                 means.append(mean_sc)
-                if self.verbose and int(self.verbose) > 0:
-                    tag = " (cached)" if cached_hit else ""
-                    print(
-                        f"[GA gen {gen_idx}/{n_gen} | cand {cand_idx}/{len(pop)}] "
-                        f"cv_score={mean_sc:.4f} ({elapsed:.1f}s){tag}",
-                        flush=True,
-                    )
             return means
+
+        recorded_positions = set()
+
+        def record_candidate(gen_idx, pop, results, cache_hits, index):
+            """Append one candidate to results, print RAM, checkpoint.
+
+            Idempotent per (generation, position): the sequential path
+            records each candidate as it finishes, the final sweep then
+            only records cached/duplicate positions not yet recorded.
+            Returns the candidate mean score either way.
+            """
+            result = results[index]
+            if result is None:
+                raise RuntimeError("Evolutionary candidate evaluation produced no result")
+            fold_scores, elapsed, fold_times, fold_budget_stopped = result
+            mean_sc = float(np.mean(fold_scores))
+            position = (gen_idx, index)
+            if position in recorded_positions:
+                return mean_sc
+            recorded_positions.add(position)
+            cand = pop[index]
+            cached_hit = cache_hits[index]
+            decoded = _decode_skopt_params(cand)
+            all_params.append(decoded)
+            all_fold_scores.append(fold_scores)
+            all_times.append(elapsed)
+            generations_recorded.append(int(gen_idx))
+            candidate_indices_recorded.append(int(index + 1))
+            # Cached elites were not re-evaluated this generation;
+            # NaN keeps the fold-time graph counting each real fold once.
+            if cached_hit:
+                all_fold_times.append([float("nan")] * len(fold_times))
+                all_fold_budget_stopped.append([False] * len(fold_times))
+            else:
+                all_fold_times.append(fold_times)
+                all_fold_budget_stopped.append(fold_budget_stopped)
+            _save_evolution_checkpoint(
+                checkpoint_path, generations_recorded, candidate_indices_recorded,
+                all_params, all_fold_scores, all_times, all_fold_times,
+                int(self.random_state or 42),
+            )
+            if self.verbose and int(self.verbose) > 0:
+                tag = " (cached)" if cached_hit else ""
+                print(
+                    f"[GA gen {gen_idx}/{n_gen} | cand {index + 1}/{len(pop)}] "
+                    f"cv_score={mean_sc:.4f} ({elapsed:.1f}s){tag}",
+                    flush=True,
+                )
+                print(
+                    f"[RAM gen {gen_idx}/{n_gen} | cand {index + 1}/{len(pop)}] "
+                    f"{_format_ram_status()}",
+                    flush=True,
+                )
+            return mean_sc
 
         fitness = evaluate_pop(population, 0)
         c_prob = float(self.crossover_probability if self.crossover_probability is not None else self.crossover_prob)
