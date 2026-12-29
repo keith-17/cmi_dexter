@@ -130,6 +130,11 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                 'estimator__tof_spatial_filters': 'EInt(50, 500)',
                 'estimator__fusion_units': 'EInt(50, 600)',
                 'estimator__dense_units': 'EInt(10, 500)',
+                'estimator__dense_layers': 'EInt(1, 2)',
+                'estimator__static_units': 'EInt(16, 100)',
+                'estimator__static_layers': 'EInt(1, 2)',
+                'estimator__attention_heads': 'EInt(1, 4)',
+                'estimator__attention_units': 'EInt(16, 256)',
             }
             if key in intentional_evo_splits:
                 self.assertEqual(ast.unparse(evo[key]), intentional_evo_splits[key], key)
