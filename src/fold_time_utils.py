@@ -240,3 +240,75 @@ def plot_fold_time_distribution(
     figure.savefig(output_path, dpi=200, facecolor=figure.get_facecolor())
     plt.close(figure)
     return output_path
+
+def plot_time_distribution(times_seconds, cap_seconds=150.0, title="Time per candidate", x_label="Time", stopped=None, output_path=None):
+    """Colourful plain-English distribution in seconds, cap line, no mu/sigma."""
+    all_times=np.asarray(list(times_seconds),dtype=np.float32)
+    finite=np.isfinite(all_times)
+    times=all_times[finite].astype(float)
+    if len(times)==0: raise ValueError("No finite times to plot")
+    flags=np.zeros(len(all_times),dtype=bool) if stopped is None else np.asarray(list(stopped),dtype=bool)
+    if len(flags)!=len(all_times): raise ValueError("stopped must have one entry per time")
+    flags=flags[finite]
+    cap=float(cap_seconds)
+    output_path=Path(output_path or "time_distribution.png")
+    output_path.parent.mkdir(parents=True,exist_ok=True)
+    x_min=0.0; x_max=max(cap*1.08,float(times.max())*1.05,cap+1)
+    x=np.linspace(x_min,x_max,600,dtype=np.float32)
+    bandwidth=max(cap/18.0,1.0)
+    density=smoothed_density_curve(times,x.astype(float),bandwidth_minutes=bandwidth)
+    fig,ax=plt.subplots(figsize=(11,6)); fig.patch.set_facecolor("#111418"); ax.set_facecolor("#111418")
+    zones=(("Fast",0,.66,"#4DB6AC"),("Moderate",.66,.86,"#64B5F6"),("Near cap",.86,1.0,"#FFB74D"),("Over cap",1.0,x_max/cap,"#E57373"))
+    for label,start_fraction,end_fraction,colour in zones:
+        start=start_fraction*cap; end=min(end_fraction*cap,x_max)
+        mask=(x>=start)&(x<=end)
+        count=int(np.sum(times>=cap)) if label=="Over cap" else int(np.sum((times>=start)&(times<end)))
+        ax.fill_between(x[mask],density[mask],color=colour,alpha=.88)
+        if end>start:
+            ax.text((start+end)/2,.25,f"{label}\n{count} candidates",ha="center",va="bottom",color="#111418",fontsize=10,weight="bold")
+    ax.plot(x,density,color="#e6edf3",linewidth=1.8)
+    ax.axvline(cap,color="#ff4d4d",linewidth=2.4,linestyle="--")
+    ax.text(cap+cap*.01,4.45,f"{cap:g}s cap",color="#ff8f8f",fontsize=11,rotation=90,va="top")
+    average=float(times.mean()); ax.axvline(average,color="#c9d1d9",linewidth=1.4,linestyle=":")
+    ax.text(average-cap*.01,4.45,f"Average {average:.1f}s",color="#c9d1d9",fontsize=10,rotation=90,va="top",ha="right")
+    rng=np.random.default_rng(2)
+    for value,was_stopped in zip(times,flags):
+        y=4.75+float(rng.uniform(-.12,.12))
+        ax.plot(value,y,"D" if was_stopped else "o",color="#ff4d4d" if was_stopped else "#ffd166",markersize=9,markeredgecolor="white" if was_stopped else "#111418")
+    ax.set_xlim(x_min,x_max); ax.set_ylim(0,5.3); ax.set_yticks([])
+    ax.set_xlabel(f"{x_label} (seconds)",color="#e6edf3",fontsize=13)
+    ax.set_ylabel("How many candidates",color="#e6edf3",fontsize=12)
+    ax.set_title(f"{title} ({len(times)} candidates)",color="#e6edf3",fontsize=15,pad=14)
+    ax.tick_params(colors="#c9d1d9")
+    for spine in ax.spines.values(): spine.set_color("#8b949e")
+    legend=ax.legend(handles=[Line2D([0],[0],marker="o",color="none",markerfacecolor="#ffd166",label="Finished"),Line2D([0],[0],marker="D",color="none",markerfacecolor="#ff4d4d",label="Stopped by cap"),Line2D([0],[0],color="#ff4d4d",linestyle="--",label=f"{cap:g}s cap")],loc="upper center",facecolor="#161b22",edgecolor="#30363d",labelcolor="#e6edf3",title="Key")
+    legend.get_title().set_color("#e6edf3")
+    fig.tight_layout(); fig.savefig(output_path,dpi=200,facecolor=fig.get_facecolor()); plt.close(fig)
+    return output_path
+
+def plot_candidate_time_distributions(extraction_seconds,fit_seconds,total_seconds,extraction_stopped=None,fit_stopped=None,output_dir="."):
+    output_dir=Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
+    return {
+      "extraction":plot_time_distribution(extraction_seconds,150,"Extraction time per candidate","Extraction time",extraction_stopped,output_dir/"extraction_time_distribution.png"),
+      "fit":plot_time_distribution(fit_seconds,150,"Fit time per candidate","Fit time",fit_stopped,output_dir/"fit_time_distribution.png"),
+      "total":plot_time_distribution(total_seconds,300,"Total time per candidate","Total time (extraction + training)",None,output_dir/"total_time_distribution.png"),
+    }
+
+def _flatten_candidate_values(values):
+    flattened=[]
+    for value in values or []:
+        if isinstance(value,(list,tuple,np.ndarray)): flattened.extend(list(value))
+        else: flattened.append(value)
+    return flattened
+
+def collect_candidate_time_series(cv_results):
+    results=cv_results or {}
+    total=_flatten_candidate_values(results.get("candidate_total_times"))
+    if not total: total=_flatten_candidate_values(results.get("fold_times"))
+    return {
+      "extraction_seconds":_flatten_candidate_values(results.get("candidate_extraction_times")),
+      "fit_seconds":_flatten_candidate_values(results.get("candidate_fit_times")),
+      "total_seconds":total,
+      "extraction_stopped":_flatten_candidate_values(results.get("candidate_extraction_stopped")),
+      "fit_stopped":_flatten_candidate_values(results.get("candidate_fit_stopped")),
+    }

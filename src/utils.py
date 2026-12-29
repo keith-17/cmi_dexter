@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import gc
 import hashlib
+import functools
 import itertools
 import json
 import math
@@ -43,6 +44,7 @@ from torch import nn
 # 2/9: FP16 AMP on CUDA + cudnn autotune. Guarded: CPU/no-CUDA = plain FP32.
 # ---------------------------------------------------------------------------
 import contextlib as _contextlib
+import contextvars as _contextvars
 import threading as _threading
 from collections import OrderedDict as _OrderedDict
 
@@ -83,7 +85,62 @@ _SPEED_CACHE_LOCK = _threading.RLock()
 SPEED_CACHE_MAX_ENTRIES = max(1, int(os.environ.get("CMI_SPEED_CACHE_MAX_ENTRIES", "128")))
 SPEED_CACHE_MAX_BYTES = int(float(os.environ.get("CMI_SPEED_CACHE_MAX_GB", "6")) * (1024 ** 3))
 SPEED_CACHE_STATS: Dict[str, int] = {"evictions": 0, "bypassed_oversize": 0}
-CACHE_VERSION = "speed-v5-per-sensor-2026-12-29"  # bump invalidates cache keys + stale Bayes checkpoints
+CACHE_VERSION = "speed-v6-caps-parallel-2026-12-29"  # bump invalidates cache keys + stale Bayes checkpoints
+
+# Cooperative extraction deadline: thread-local so two GPU candidate workers
+# have independent caps. Checks occur between branches/static pieces; a
+# single piece can overrun until next check, actual elapsed is logged.
+_EXTRACTION_DEADLINE = _contextvars.ContextVar("extraction_deadline", default=None)
+class ExtractionTimeoutError(TimeoutError):
+    def __init__(self, cap_seconds, elapsed_seconds, stage):
+        self.cap_seconds=float(cap_seconds); self.elapsed_seconds=float(elapsed_seconds); self.stage=str(stage)
+        super().__init__(f"extraction exceeded {self.cap_seconds:.3f}s cap at {self.stage}: {self.elapsed_seconds:.3f}s")
+@_contextlib.contextmanager
+def extraction_deadline_context(cap_seconds):
+    token=_EXTRACTION_DEADLINE.set(None if cap_seconds is None else (time.monotonic(),float(cap_seconds)))
+    try: yield
+    finally: _EXTRACTION_DEADLINE.reset(token)
+def check_extraction_deadline(stage="extraction"):
+    value=_EXTRACTION_DEADLINE.get()
+    if value is None: return
+    started_at,cap=value; elapsed=time.monotonic()-started_at
+    if elapsed>cap: raise ExtractionTimeoutError(cap,elapsed,stage)
+def speed_cache_stats_snapshot():
+    with _SPEED_CACHE_LOCK: return dict(SPEED_CACHE_STATS)
+def speed_cache_stats_delta(before,after):
+    keys=set(before)|set(after)
+    return {key:int(after.get(key,0))-int(before.get(key,0)) for key in sorted(keys)}
+def summarise_speed_cache_delta(delta):
+    hits=sum(value for key,value in delta.items() if key.endswith("_hit"))
+    misses=sum(value for key,value in delta.items() if key.endswith("_miss"))
+    by_kind={}
+    for key,value in delta.items():
+        if key.endswith("_hit") or key.endswith("_miss"):
+            kind=key.rsplit("_",1)[0]; by_kind.setdefault(kind,{"hit":0,"miss":0})[key.rsplit("_",1)[1]]=int(value)
+    total=hits+misses
+    return {"hits":int(hits),"misses":int(misses),"hit_rate":(hits/total if total else 0.0),"by_kind":by_kind,"evictions":int(delta.get("evictions",0)),"bypassed_oversize":int(delta.get("bypassed_oversize",0))}
+def format_speed_cache_delta(delta):
+    summary=summarise_speed_cache_delta(delta)
+    kinds=" ".join(f"{kind}:{values['hit']}h/{values['miss']}m" for kind,values in sorted(summary["by_kind"].items()))
+    return (f"cache hits={summary['hits']} misses={summary['misses']} hit_rate={summary['hit_rate']:.1%} "
+            f"evictions={summary['evictions']} bypassed={summary['bypassed_oversize']} "
+            f"cache_bytes={_speed_cache_bytes()} {kinds}").strip()
+# Bounded global extraction parallelism across candidate workers. Default
+# leaves CPU for training/data staging; env override for Kaggle tuning.
+EXTRACTION_MAX_WORKERS=max(1,int(os.environ.get("CMI_EXTRACTION_MAX_WORKERS",str(max(1,min(2,os.cpu_count() or 2))))))
+_EXTRACTION_WORKER_SEMAPHORE=_threading.BoundedSemaphore(EXTRACTION_MAX_WORKERS)
+for _thread_variable in ("OMP_NUM_THREADS","MKL_NUM_THREADS","OPENBLAS_NUM_THREADS","NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_thread_variable,"1")
+try:
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+except Exception:
+    pass
+
+def _compute_branch_entry_bounded(extractor, work_df, groups, sequence_layouts, starts_by_sequence, rates, branch_name):
+    with _EXTRACTION_WORKER_SEMAPHORE:
+        check_extraction_deadline(f"raw branch {branch_name}")
+        return extractor._compute_branch_entry(branch_name, work_df, groups, sequence_layouts, starts_by_sequence, rates)
 
 def _stable_repr(obj: Any) -> str:
     if isinstance(obj, Mapping):
@@ -142,10 +199,10 @@ def _columns_fingerprint(X: pd.DataFrame, columns: Sequence[str]) -> str:
     total_bytes = sum(int(X[column].memory_usage(index=False, deep=False))
                       for column in present)
     if len(present) > 8 and total_bytes > 8 * 1024 * 1024:
-        workers = min(8, os.cpu_count() or 1, len(present))
+        workers = min(EXTRACTION_MAX_WORKERS, len(present))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             column_digests = list(executor.map(
-                lambda column: _column_digest(X, column), present))
+                functools.partial(_column_digest,X), present))
     else:
         column_digests = [_column_digest(X, column) for column in present]
     for column_digest in column_digests:
@@ -1120,12 +1177,12 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         """Extract ``columns`` from ``X`` in one vectorized pass (missing columns filled with NaN)."""
         present_cols = [c for c in columns if c in X.columns]
         if len(present_cols) == len(columns):
-            return X[list(columns)].to_numpy(dtype=np.float64, copy=False)
-        out = np.full((len(X), len(columns)), np.nan, dtype=np.float64)
+            return X[list(columns)].to_numpy(dtype=np.float32, copy=False)
+        out = np.full((len(X), len(columns)), np.nan, dtype=np.float32)
         if present_cols:
             col_map = {c: i for i, c in enumerate(columns)}
             idx = [col_map[c] for c in present_cols]
-            out[:, idx] = X[present_cols].to_numpy(dtype=np.float64, copy=False)
+            out[:, idx] = X[present_cols].to_numpy(dtype=np.float32, copy=False)
         return out
 
     def _shared_cache_params(self, primary_mod: str) -> Dict[str, Any]:
@@ -1292,7 +1349,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             "sequence_durations_s": layout["sequence_durations_s"],
             "thm_seq_baseline": (
                 entries["thm"]["thm_seq_baseline"] if "thm" in rates
-                else np.full(n_windows, np.nan, dtype=np.float64)),
+                else np.full(n_windows, np.nan, dtype=np.float32)),
             "channel_names": {
                 name: list(entries[name]["channel_names"]) for name in rates},
             "rates": dict(rates),
@@ -1357,14 +1414,28 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         if need_layout:
             layout_entry = {
                 "sequence_ids": np.asarray(seq_ids),
-                "window_index": np.asarray(win_idx),
-                "window_starts_s": np.asarray(win_starts_s, dtype=np.float64),
-                "sequence_durations_s": np.asarray(seq_durs_s, dtype=np.float64),
+                "window_index": np.asarray(win_idx, dtype=np.int32),
+                "window_starts_s": np.asarray(win_starts_s, dtype=np.float32),
+                "sequence_durations_s": np.asarray(seq_durs_s, dtype=np.float32),
             }
         entries = {}
-        for branch in wanted_branches:
-            entries[branch] = self._compute_branch_entry(
-                branch, work_df, groups, sequence_layouts, starts_by_sequence, rates)
+        check_extraction_deadline("raw layout")
+        if len(wanted_branches) > 1 and EXTRACTION_MAX_WORKERS > 1:
+            # Threads: NumPy/SciPy release GIL in heavy kernels; global
+            # semaphore bounds total work across both candidate workers.
+            # Results assembled in wanted_branches order, deterministic.
+            compute_one = functools.partial(
+                _compute_branch_entry_bounded, self, work_df, groups,
+                sequence_layouts, starts_by_sequence, rates)
+            with ThreadPoolExecutor(max_workers=min(len(wanted_branches), EXTRACTION_MAX_WORKERS)) as executor:
+                computed = list(executor.map(compute_one, wanted_branches))
+            entries = dict(zip(wanted_branches, computed))
+        else:
+            for branch in wanted_branches:
+                check_extraction_deadline(f"raw branch {branch}")
+                entries[branch] = self._compute_branch_entry(
+                    branch, work_df, groups, sequence_layouts, starts_by_sequence, rates)
+        check_extraction_deadline("raw branches complete")
         return layout_entry, entries
 
     def _primary_length(self, n_rows: int, primary_mod: str, rates) -> int:
@@ -1390,65 +1461,54 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         else:
             acc_all = rot_all = thm_all = None
             tof_all = self._extract_column_block(work_df, TOF_COLUMNS)
-        branch_rate = rates.get(
-            branch,
-            positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate"))
+        branch_rate = rates.get(branch, positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate"))
         window_length = seconds_to_samples(self.window_seconds, branch_rate)
-        arrays, masks, present_flags = [], [], []
-        obs_axes_list, q_obs_list, row_present_list, obs_list, baselines = [], [], [], [], []
-        for (_, positions), layout, starts in zip(
-                groups.items(), sequence_layouts, starts_by_sequence):
+        total_windows = int(sum(len(starts) for starts in starts_by_sequence))
+        channel_names = list(self.channel_names().get(branch, self._imu_plan()[0]))
+        arrays = np.zeros((total_windows, window_length, len(channel_names)), dtype=np.float32)
+        masks = np.zeros((total_windows, window_length), dtype=bool)
+        present_flags = np.zeros(total_windows, dtype=bool)
+        obs_axes = np.zeros((total_windows, window_length, 3), dtype=bool) if branch == "imu" else None
+        q_obs = np.zeros((total_windows, window_length), dtype=bool) if branch == "imu" else None
+        row_present = np.zeros((total_windows, window_length), dtype=bool) if branch == "imu" else None
+        obs = np.zeros((total_windows, window_length), dtype=bool) if branch != "imu" else None
+        baselines = np.zeros(total_windows, dtype=np.float32) if branch == "thm" else None
+        primary_rate = rates["imu" if "imu" in rates else next(iter(rates))]
+        window_index = 0
+        for (_, positions), layout, starts in zip(groups.items(), sequence_layouts, starts_by_sequence):
+            check_extraction_deadline(f"raw branch {branch} sequence")
             if branch == "imu":
                 prepared = self._prepare_imu(layout, acc_all[positions], rot_all[positions])
             elif branch == "thm":
                 prepared = self._prepare_thm(layout, thm_all[positions], rates["thm"])
             else:
                 prepared = self._prepare_tof(layout, tof_all[positions], rates["tof"])
-            present_flags.extend([bool(prepared["present"])] * len(starts))
-            for start_primary in starts:
-                start = int(round(
-                    (start_primary / rates["imu" if "imu" in rates else next(iter(rates))])
-                    * branch_rate))
+            starts_array = np.asarray(starts, dtype=np.int32)
+            branch_starts = np.rint(starts_array.astype(np.float32) / np.float32(primary_rate) * np.float32(branch_rate)).astype(np.int32)
+            for start in branch_starts:
                 segment = prepared["array"][start:start + window_length]
-                window = np.zeros((window_length, prepared["array"].shape[1]), dtype=np.float32)
-                window[:len(segment)] = segment
-                if not prepared["present"]:
-                    window[:] = 0.0
-                arrays.append(window)
-                mask = np.zeros(window_length, dtype=bool)
-                mask[:len(segment)] = True
-                masks.append(mask)
+                if prepared["present"]:
+                    arrays[window_index, :len(segment)] = segment
+                masks[window_index, :len(segment)] = True
+                present_flags[window_index] = bool(prepared["present"])
                 if branch == "imu":
-                    for key, collected in (
-                            ("obs_axes", obs_axes_list), ("q_obs", q_obs_list),
-                            ("row_present", row_present_list)):
+                    for key, target in (("obs_axes", obs_axes), ("q_obs", q_obs), ("row_present", row_present)):
                         obs_segment = prepared[key][start:start + window_length]
-                        obs_window = np.zeros(
-                            (window_length,) + prepared[key].shape[1:], dtype=bool)
-                        obs_window[:len(obs_segment)] = obs_segment
-                        collected.append(obs_window)
+                        target[window_index, :len(obs_segment)] = obs_segment
                 else:
                     obs_segment = prepared["obs"][start:start + window_length]
-                    obs_window = np.zeros(window_length, dtype=bool)
-                    obs_window[:len(obs_segment)] = obs_segment
-                    obs_list.append(obs_window)
+                    obs[window_index, :len(obs_segment)] = obs_segment
                     if branch == "thm":
-                        baselines.append(float(prepared["thm_seq_baseline"]))
-        entry = {
-            "array": np.stack(arrays) if arrays else np.zeros((0, window_length, 0), dtype=np.float32),
-            "mask": np.stack(masks) if masks else np.zeros((0, window_length), dtype=bool),
-            "present": np.asarray(present_flags, dtype=bool),
-            "channel_names": list(self.channel_names().get(branch, self._imu_plan()[0])),
-            "rate": float(branch_rate),
-        }
+                        baselines[window_index] = np.float32(prepared["thm_seq_baseline"])
+                window_index += 1
+        entry = {"array": arrays, "mask": masks, "present": present_flags,
+                 "channel_names": channel_names, "rate": float(branch_rate)}
         if branch == "imu":
-            entry["obs_axes"] = np.stack(obs_axes_list)
-            entry["q_obs"] = np.stack(q_obs_list)
-            entry["row_present"] = np.stack(row_present_list)
+            entry["obs_axes"] = obs_axes; entry["q_obs"] = q_obs; entry["row_present"] = row_present
         else:
-            entry["obs"] = np.stack(obs_list)
+            entry["obs"] = obs
         if branch == "thm":
-            entry["thm_seq_baseline"] = np.asarray(baselines, dtype=np.float64)
+            entry["thm_seq_baseline"] = baselines
         return entry
 
     def _prepare_sequence(self, frame: pd.DataFrame) -> Dict[str, Any]:
@@ -1491,7 +1551,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
     def _place_dense(self, layout, raw_arr: np.ndarray) -> np.ndarray:
         if layout["is_dense"]:
             return raw_arr.copy()
-        out = np.full((layout["n_rows"], raw_arr.shape[1]), np.nan, dtype=np.float64)
+        out = np.full((layout["n_rows"], raw_arr.shape[1]), np.nan, dtype=np.float32)
         out[layout["pos"]] = raw_arr[layout["order"]]
         return out
 
@@ -2052,7 +2112,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 f"family_{spec.name}",
                 identities + config_key_parts,
                 lambda spec=spec: {
-                    name: np.asarray(array, dtype=np.float64)
+                    name: np.asarray(array, dtype=np.float32)
                     for name, array in spec.function(chunks, config).items()},
             )
             if not produced:
@@ -2127,7 +2187,9 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                     )
         generic = list(columns)
 
+        check_extraction_deadline("static backend")
         descriptor_cols, reports = self._descriptor_columns_cached(chunks)
+        check_extraction_deadline("signal descriptors")
         columns.update(descriptor_cols)
         for feat_name in descriptor_cols:
             canon = LEGACY_TO_CANONICAL.get(feat_name, feat_name)
@@ -2147,6 +2209,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             )
 
         family_cols = self._family_columns_cached(chunks, manifest)
+        check_extraction_deadline("domain families")
         columns.update(family_cols)
 
         ms_scales = self._parsed_window_seconds_list()
@@ -2180,8 +2243,8 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         if self.sequence_aggregation_features and n:
             src_names = list(columns.keys())
             src_mat = (
-                np.column_stack([np.asarray(columns[k], dtype=np.float64) for k in src_names])
-                if src_names else np.zeros((n, 0), dtype=np.float64)
+                np.column_stack([np.asarray(columns[k], dtype=np.float32) for k in src_names])
+                if src_names else np.zeros((n, 0), dtype=np.float32)
             )
             agg_entry_key = _hash_parts([
                 CACHE_VERSION, "sequence_aggregation", src_names, src_mat,
@@ -2240,8 +2303,8 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         matrix = np.zeros((n, len(names)), dtype=np.float32)
         for j, name in enumerate(names):
             if name in columns:
-                matrix[:, j] = np.nan_to_num(np.asarray(columns[name], dtype=np.float64), nan=0.0,
-                                             posinf=0.0, neginf=0.0).astype(np.float32)
+                matrix[:, j] = np.nan_to_num(np.asarray(columns[name], dtype=np.float32), nan=0.0,
+                                             posinf=0.0, neginf=0.0)
         self.feature_manifest_ = manifest
         out = dict(chunks)
         out.update(
@@ -2330,17 +2393,22 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             if name not in chunks["branches"]:
                 continue
             mean, std = self.scalers_[name]
-            arr = (chunks["branches"][name] - mean) / std
+            arr = np.array(chunks["branches"][name], dtype=np.float32, copy=True)
+            arr -= mean; arr /= std
             _bound = float(self.static_clip) * 5 if self.static_clip is not None else 1e4
-            arr = np.clip(np.nan_to_num(arr, nan=0.0, posinf=_bound, neginf=-_bound), -_bound, _bound)
-            arr = arr * chunks["masks"][name][:, :, None] * chunks["present"][:, j][:, None, None]
-            branches[name] = arr.astype(np.float32)
+            np.nan_to_num(arr, copy=False, nan=0.0, posinf=_bound, neginf=-_bound)
+            np.clip(arr, -_bound, _bound, out=arr)
+            arr *= chunks["masks"][name][:, :, None]
+            arr *= chunks["present"][:, j][:, None, None]
+            branches[name] = arr
         out["branches"] = branches
         mean, std = self.static_scaler_
-        static = (chunks["static"] - mean) / std
+        static = np.array(chunks["static"], dtype=np.float32, copy=True)
+        static -= mean; static /= std
         _sbound = float(self.static_clip) if self.static_clip is not None else 1e4
-        static = np.clip(np.nan_to_num(static, nan=0.0, posinf=_sbound, neginf=-_sbound), -_sbound, _sbound)
-        out["static"] = static.astype(np.float32)
+        np.nan_to_num(static, copy=False, nan=0.0, posinf=_sbound, neginf=-_sbound)
+        np.clip(static, -_sbound, _sbound, out=static)
+        out["static"] = static
         return out
 
     def select_static_top_k(self, scaled_chunks: Dict[str, Any], y_windows: np.ndarray, k: Optional[int]):
@@ -2515,7 +2583,7 @@ class TSAugmentor(BaseAugmentor):
         channel_names: Optional[Sequence[str]] = None,
     ):
         """Augment ``x`` ``(N, T, C)`` -- all samples share the same length ``T``."""
-        x = np.asarray(x, dtype=np.float64)
+        x = np.asarray(x, dtype=np.float32)
         n, length, channels = x.shape
         out = x.copy()
         protect = np.zeros(n, dtype=bool) if protect is None else np.asarray(protect, dtype=bool)
@@ -2591,7 +2659,7 @@ class TSAugmentor(BaseAugmentor):
             sh_idx = np.flatnonzero(gate & (~protect) & (rng.random(n) < float(self.per_aug_prob)))
             if len(sh_idx):
                 out[sh_idx] = shift_time(out[sh_idx], max_abs, rng)
-        return out.astype(x.dtype if x.dtype == np.float32 else np.float64)
+        return out.astype(np.float32, copy=False)
 
     def augment_chunks(self, chunks: Dict[str, Any], rng: np.random.Generator) -> Dict[str, Any]:
         """Return a copy of raw (unscaled) chunks with augmented branch tensors."""
@@ -3696,6 +3764,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         use_ema: bool = False,
         tta_mode: str = "none",
         max_candidate_seconds: Optional[float] = None,
+        max_extraction_seconds: Optional[float] = None,
         # --- pretraining & masked-signal SSL (0 / 'none' = disabled) ---
         pretraining_mode: str = "none",
         pretraining_source: str = "all",
@@ -3795,6 +3864,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.use_ema = use_ema
         self.tta_mode = tta_mode
         self.max_candidate_seconds = max_candidate_seconds
+        self.max_extraction_seconds = max_extraction_seconds
         self.pretraining_mode = pretraining_mode
         self.pretraining_source = pretraining_source
         self.pretraining_label_column = pretraining_label_column
@@ -3882,6 +3952,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             raise InvalidParams(f"tta_mode must be one of {TTA_MODES}, got {self.tta_mode!r}")
         if self.max_candidate_seconds is not None and float(self.max_candidate_seconds) <= 0:
             raise InvalidParams("max_candidate_seconds must be None or > 0")
+        if self.max_extraction_seconds is not None and float(self.max_extraction_seconds) <= 0:
+            raise InvalidParams("max_extraction_seconds must be None or > 0")
         if self.class_weight_mode not in {None, "none", "balanced"}:
             raise InvalidParams("class_weight_mode must be None, 'none', or 'balanced'")
         if int(self.epochs) < 1 or int(self.batch_size) < 1:
@@ -4036,12 +4108,30 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
     def fit(self, X: pd.DataFrame, y: Any):
         self.fit_failed_ = False
         self.fit_error_ = None
+        self.extraction_timed_out_ = False
+        self.extraction_cap_seconds_ = self.max_extraction_seconds
+        self.training_cap_seconds_ = self.max_candidate_seconds
+        self.cache_stats_delta_ = {}
+        cache_before = speed_cache_stats_snapshot()
         try:
-            return self._fit_impl(X, y)
+            result = self._fit_impl(X, y)
+            self.cache_stats_delta_ = speed_cache_stats_delta(cache_before, speed_cache_stats_snapshot())
+            self.fit_seconds_ = float(getattr(self, "training_budget_elapsed_seconds_", 0.0))
+            self.total_seconds_ = float(getattr(self, "extraction_seconds_", 0.0)) + self.fit_seconds_
+            if self.verbose and int(self.verbose) > 0:
+                print(f"  [candidate time] t_extract={self.extraction_seconds_:.1f}s t_fit={self.fit_seconds_:.1f}s t_total={self.total_seconds_:.1f}s {format_speed_cache_delta(self.cache_stats_delta_)} {_format_ram_status()}", flush=True)
+            return result
         except Exception as exc:
+            self.cache_stats_delta_ = speed_cache_stats_delta(cache_before, speed_cache_stats_snapshot())
+            if isinstance(exc, ExtractionTimeoutError):
+                self.extraction_timed_out_ = True
+                self.extraction_seconds_ = float(exc.elapsed_seconds)
+                self.extraction_cap_seconds_ = float(exc.cap_seconds)
+            self.fit_seconds_ = float(getattr(self, "training_budget_elapsed_seconds_", 0.0))
+            self.total_seconds_ = float(getattr(self, "extraction_seconds_", 0.0)) + self.fit_seconds_
+            self._record_failure(exc)
             if self.invalid_candidate_policy == "raise":
                 raise
-            self._record_failure(exc)
             return self
 
     def _fit_impl(self, X: pd.DataFrame, y: Any):
@@ -4097,36 +4187,39 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     self._composite_to_primary_ = np.asarray(prim_idx, dtype=np.int64)
         n_train_classes = len(train_le.classes_)
 
-        extraction_started_at = time.monotonic()  # point 22
-        raw_fit = self.extractor_.raw_chunks(X_fit)
-        feat_fit = self.extractor_.featurize(raw_fit)
-        self.extractor_.fit_scalers(feat_fit)
-        train_chunks = self.extractor_.scale(feat_fit)
+        extraction_started_at = time.monotonic()
+        with extraction_deadline_context(self.max_extraction_seconds):
 
-        # Optional supervised top-k selection of static features (training windows only)
-        self.static_feature_scores_ = None
-        if self.static_top_k is not None:
-            win_labels = self.le_.transform(
-                pd.Series(train_chunks["sequence_ids"].astype(str)).map(y_fit_seq).to_numpy()
-            )
-            keep, self.static_feature_scores_ = self.extractor_.select_static_top_k(
-                train_chunks, win_labels, int(self.static_top_k),
-            )
-            if len(keep) != train_chunks["static"].shape[1]:
-                feat_fit = dict(feat_fit)
-                feat_fit["static"] = feat_fit["static"][:, keep]
-                feat_fit["static_names"] = list(self.extractor_.static_names_)
-                train_chunks = self.extractor_.scale(feat_fit)
-            if self.verbose and int(self.verbose) > 0:
-                print(f"  [feature selection] kept {len(keep)} static features (top_k={self.static_top_k})", flush=True)
-        self.descriptor_feature_names_ = list(self.extractor_.descriptor_feature_names_)
-        self.static_feature_names_ = list(self.extractor_.static_names_)
-        self.feature_manifest_ = getattr(self.extractor_, "feature_manifest_", None)
+            raw_fit = self.extractor_.raw_chunks(X_fit)
+            feat_fit = self.extractor_.featurize(raw_fit)
+            self.extractor_.fit_scalers(feat_fit)
+            train_chunks = self.extractor_.scale(feat_fit)
 
-        # Validation extraction is also outside the training budget. Do it
-        # before augmentation so the budget boundary is unambiguous.
-        val_chunks = self.extractor_.transform_chunks(X_val) if len(X_val) else None
-        self.extraction_seconds_ = time.monotonic() - extraction_started_at  # point 22
+            # Optional supervised top-k selection of static features (training windows only)
+            self.static_feature_scores_ = None
+            if self.static_top_k is not None:
+                win_labels = self.le_.transform(
+                    pd.Series(train_chunks["sequence_ids"].astype(str)).map(y_fit_seq).to_numpy()
+                )
+                keep, self.static_feature_scores_ = self.extractor_.select_static_top_k(
+                    train_chunks, win_labels, int(self.static_top_k),
+                )
+                if len(keep) != train_chunks["static"].shape[1]:
+                    feat_fit = dict(feat_fit)
+                    feat_fit["static"] = feat_fit["static"][:, keep]
+                    feat_fit["static_names"] = list(self.extractor_.static_names_)
+                    train_chunks = self.extractor_.scale(feat_fit)
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"  [feature selection] kept {len(keep)} static features (top_k={self.static_top_k})", flush=True)
+            self.descriptor_feature_names_ = list(self.extractor_.descriptor_feature_names_)
+            self.static_feature_names_ = list(self.extractor_.static_names_)
+            self.feature_manifest_ = getattr(self.extractor_, "feature_manifest_", None)
+
+            # Validation extraction is also outside the training budget. Do it
+            # before augmentation so the budget boundary is unambiguous.
+            val_chunks = self.extractor_.transform_chunks(X_val) if len(X_val) else None
+            self.extraction_seconds_ = time.monotonic() - extraction_started_at  # point 22
+            check_extraction_deadline("extraction complete")
 
         budget_started_at = time.monotonic()
         if self.verbose and int(self.verbose) > 0:
@@ -6110,6 +6203,7 @@ def _finalize_search_results(
     y: Any,
     all_fold_times: Optional[List[List[float]]] = None,
     all_fold_budget_stopped: Optional[List[List[bool]]] = None,
+    all_candidate_details: Optional[List[List[Dict[str, Any]]]] = None,
 ):
     """Populate ``cv_results_``, select the best candidate index/score/params, and refit if requested."""
     mean_scores = np.array([float(np.mean(s)) for s in all_fold_scores], dtype=float)
@@ -6136,6 +6230,11 @@ def _finalize_search_results(
         all_fold_budget_stopped = [[False] * len(scores) for scores in all_fold_scores]
     search.cv_results_["fold_times"] = all_fold_times
     search.cv_results_["fold_budget_stopped"] = all_fold_budget_stopped
+    if all_candidate_details is None:
+        all_candidate_details = [[_model_timing_details(None) for _ in scores] for scores in all_fold_scores]
+    search.cv_results_["candidate_details"] = all_candidate_details
+    for result_key, detail_key in (("candidate_extraction_times","extraction_seconds"),("candidate_fit_times","fit_seconds"),("candidate_total_times","total_seconds"),("candidate_extraction_stopped","extraction_timed_out"),("candidate_fit_stopped","fit_stopped")):
+        search.cv_results_[result_key] = [[detail.get(detail_key) for detail in details] for details in all_candidate_details]
     for split_i in range(n_splits):
         search.cv_results_[f"split{split_i}_fit_time"] = np.array(
             [times[split_i] if split_i < len(times) else float("nan")
@@ -6184,6 +6283,23 @@ def _model_budget_stopped(model: Any) -> bool:
     return False
 
 
+def _model_timing_details(model):
+    step=model
+    named_steps=getattr(model,"named_steps",None)
+    if isinstance(named_steps,dict) and named_steps:
+        step=next(reversed(named_steps.values()))
+    extraction=float(getattr(step,"extraction_seconds_",float("nan")))
+    fit=float(getattr(step,"training_budget_elapsed_seconds_",float("nan")))
+    if getattr(step,"extraction_timed_out_",False): fit=float("nan")
+    total=getattr(step,"total_seconds_",None)
+    total=float(total) if total is not None else (extraction if fit!=fit else extraction+fit)
+    return {"extraction_seconds":extraction,"fit_seconds":fit,"total_seconds":total,
+            "extraction_timed_out":bool(getattr(step,"extraction_timed_out_",False)),
+            "extraction_cap_seconds":getattr(step,"extraction_cap_seconds_",getattr(step,"max_extraction_seconds",None)),
+            "training_cap_seconds":getattr(step,"training_cap_seconds_",getattr(step,"max_candidate_seconds",None)),
+            "fit_stopped":bool(getattr(step,"timed_out_",False)),
+            "cache_stats_delta":dict(getattr(step,"cache_stats_delta_",{}) or {}),
+            "speed_cache_bytes":_speed_cache_bytes(),"ram_status":_format_ram_status()}
 def _evaluate_cv_fold(
     estimator: Any,
     params: Mapping[str, Any],
@@ -6217,18 +6333,24 @@ def _evaluate_cv_fold(
         model.fit(X_tr, y_tr)
         score = float(scorer(model, X_va, y_va))
         budget_stopped = _model_budget_stopped(model)
+        details = _model_timing_details(model)
+        if details["extraction_timed_out"]:
+            return float(error_score), time.monotonic() - fold_started, True, details
         if score < 0 and "Timeout" in str(getattr(model, "fit_error_", "")):
-            return 0.0, time.monotonic() - fold_started, True
-        return score, time.monotonic() - fold_started, budget_stopped
+            return 0.0, time.monotonic() - fold_started, True, details
+        return score, time.monotonic() - fold_started, budget_stopped, details
+    except ExtractionTimeoutError as exc:
+        warnings.warn(f"Fold extraction timed out, censored error score: {exc}", RuntimeWarning)
+        return float(error_score), time.monotonic() - fold_started, True, _model_timing_details(model)
     except TimeoutError as exc:
         warnings.warn(f"Fold timed out, penalised valid score 0.0: {exc}", RuntimeWarning)
-        return 0.0, time.monotonic() - fold_started, True
+        return 0.0, time.monotonic() - fold_started, True, _model_timing_details(model)
     except Exception as exc:
         # print as well as warn: notebook warning filters must not hide the
         # reason a candidate scored error_score (v35: 33 silent -1s).
         print(f"[Candidate failure] fold evaluation failed: {type(exc).__name__}: {exc}", flush=True)
         warnings.warn(f"Fold evaluation failed: {exc}", RuntimeWarning)
-        return float(error_score), time.monotonic() - fold_started, _model_budget_stopped(model)
+        return float(error_score), time.monotonic() - fold_started, _model_budget_stopped(model), _model_timing_details(model)
     finally:
         # Bayes v40 kernel died (no Python traceback, candidate 13 epoch 2)
         # after 12 candidates with augmentation opened and 2 folds in
@@ -6260,7 +6382,8 @@ def _evaluate_candidate_cv(
         print(f"Candidate skipped: invalid before CV ({err})", flush=True)
         warnings.warn(f"Candidate skipped: invalid before CV ({err})", RuntimeWarning)
         return ([float(error_score)] * len(splits), 0.0,
-                [float("nan")] * len(splits), [False] * len(splits))
+                [float("nan")] * len(splits), [False] * len(splits),
+                [_model_timing_details(None) for _ in splits])
 
     t0 = time.time()
     scorer = scoring if callable(scoring) else candidate_score
@@ -6285,7 +6408,8 @@ def _evaluate_candidate_cv(
     fold_scores = [result[0] for result in fold_results]
     fold_times = [float(result[1]) for result in fold_results]
     fold_budget_stopped = [bool(result[2]) for result in fold_results]
-    return fold_scores, time.time() - t0, fold_times, fold_budget_stopped
+    fold_details = [result[3] for result in fold_results]
+    return fold_scores, time.time() - t0, fold_times, fold_budget_stopped, fold_details
 
 
 def _evaluate_grid_candidate(task: Tuple[Any, ...]) -> Tuple[List[float], float, List[float], List[bool]]:
@@ -6317,7 +6441,8 @@ def _evaluate_bayes_candidate_thread(task: Tuple[Any, ...]) -> Tuple[List[float]
     except Exception as exc:
         warnings.warn(f"Parallel candidate failed ({exc}); penalised valid score", RuntimeWarning)
         return ([0.0] * len(fold_splits), 0.0,
-                [float("nan")] * len(fold_splits), [False] * len(fold_splits))
+                [float("nan")] * len(fold_splits), [False] * len(fold_splits),
+                [_model_timing_details(None) for _ in fold_splits])
 
 
 def _save_bayes_search_checkpoint(
@@ -6358,6 +6483,7 @@ def _save_evolution_checkpoint(
     all_times: Sequence[float],
     all_fold_times: Sequence[Sequence[float]],
     random_state: int,
+    all_candidate_details: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
 ) -> None:
     """Atomically checkpoint evolution progress after every candidate.
 
@@ -6377,6 +6503,12 @@ def _save_evolution_checkpoint(
             "scores": scores,
             "times": list(all_times),
             "fold_times": [list(v) for v in all_fold_times],
+            "candidate_details": [[dict(d) for d in details] for details in (all_candidate_details or [])],
+            "candidate_extraction_times": [[d.get("extraction_seconds") for d in details] for details in (all_candidate_details or [])],
+            "candidate_fit_times": [[d.get("fit_seconds") for d in details] for details in (all_candidate_details or [])],
+            "candidate_total_times": [[d.get("total_seconds") for d in details] for details in (all_candidate_details or [])],
+            "candidate_extraction_stopped": [[bool(d.get("extraction_timed_out")) for d in details] for details in (all_candidate_details or [])],
+            "candidate_fit_stopped": [[bool(d.get("fit_stopped")) for d in details] for details in (all_candidate_details or [])],
             "best_score": scores[best_index] if best_index is not None else None,
             "best_params": dict(all_params[best_index]) if best_index is not None else None,
             "best_generation": int(generations_recorded[best_index]) if best_index is not None else None,
@@ -6454,12 +6586,14 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         ram_guard_min_available_gb: float = 2.0,
         elite_reevaluation_folds: int = 0,
         elite_reevaluation_count: int = 3,
+        candidate_time_plot_dir: Optional[str] = None,
     ):
         self.estimator = estimator
         self.checkpoint_path = checkpoint_path
         self.ram_guard_min_available_gb = ram_guard_min_available_gb
         self.elite_reevaluation_folds = elite_reevaluation_folds
         self.elite_reevaluation_count = elite_reevaluation_count
+        self.candidate_time_plot_dir = candidate_time_plot_dir
         self.initial_population = initial_population
         self.param_space = param_space if param_space is not None else param_grid
         self.param_grid = param_grid
@@ -6532,6 +6666,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         all_times: List[float] = []
         all_fold_times: List[List[float]] = []
         all_fold_budget_stopped: List[List[bool]] = []
+        all_candidate_details: List[List[Dict[str, Any]]] = []
         generations_recorded: List[int] = []
         candidate_indices_recorded: List[int] = []
         # Checkpoint after every candidate, like Bayes: a kernel death
@@ -6619,6 +6754,26 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             for cand_idx in range(1, len(pop) + 1):
                 mean_sc = record_candidate(gen_idx, pop, results, cache_hits, cand_idx - 1)
                 means.append(mean_sc)
+            if self.verbose and int(self.verbose) > 0:
+                generation_delta = {}
+                for details in all_candidate_details:
+                    for detail in details:
+                        for key, value in (detail.get("cache_stats_delta") or {}).items():
+                            generation_delta[key] = generation_delta.get(key, 0) + int(value)
+                print(f"[GA gen {gen_idx} cache] {format_speed_cache_delta(generation_delta)} {_format_ram_status()}", flush=True)
+            plot_dir = self.candidate_time_plot_dir or ("/kaggle/working" if Path("/kaggle/working").exists() else None)
+            if plot_dir:
+                try:
+                    from fold_time_utils import plot_candidate_time_distributions
+                    extraction_values = [d.get("extraction_seconds") for details in all_candidate_details for d in details]
+                    fit_values = [d.get("fit_seconds") for details in all_candidate_details for d in details]
+                    total_values = [d.get("total_seconds") for details in all_candidate_details for d in details]
+                    if any(v is not None and np.isfinite(v) for v in extraction_values) and any(v is not None and np.isfinite(v) for v in fit_values):
+                        plot_candidate_time_distributions(extraction_values, fit_values, total_values,
+                            [bool(d.get("extraction_timed_out")) for details in all_candidate_details for d in details],
+                            [bool(d.get("fit_stopped")) for details in all_candidate_details for d in details], plot_dir)
+                except Exception as exc:
+                    warnings.warn(f"Candidate time plots failed: {exc}", RuntimeWarning)
             return means
 
         recorded_positions = set()
@@ -6634,7 +6789,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             result = results[index]
             if result is None:
                 raise RuntimeError("Evolutionary candidate evaluation produced no result")
-            fold_scores, elapsed, fold_times, fold_budget_stopped = result
+            fold_scores, elapsed, fold_times, fold_budget_stopped, fold_details = result
             mean_sc = float(np.mean(fold_scores))
             position = (gen_idx, index)
             if position in recorded_positions:
@@ -6653,13 +6808,15 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             if cached_hit:
                 all_fold_times.append([float("nan")] * len(fold_times))
                 all_fold_budget_stopped.append([False] * len(fold_times))
+                all_candidate_details.append([_model_timing_details(None) for _ in fold_times])
             else:
                 all_fold_times.append(fold_times)
                 all_fold_budget_stopped.append(fold_budget_stopped)
+                all_candidate_details.append(fold_details)
             _save_evolution_checkpoint(
                 checkpoint_path, generations_recorded, candidate_indices_recorded,
                 all_params, all_fold_scores, all_times, all_fold_times,
-                int(self.random_state or 42),
+                int(self.random_state or 42), all_candidate_details,
             )
             if self.verbose and int(self.verbose) > 0:
                 tag = " (cached)" if cached_hit else ""
@@ -6673,6 +6830,9 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     f"{_format_ram_status()}",
                     flush=True,
                 )
+                if fold_details:
+                    detail = fold_details[0]
+                    print(f"[candidate time] t_extract={detail.get('extraction_seconds')}s t_fit={detail.get('fit_seconds')}s t_total={detail.get('total_seconds')}s {format_speed_cache_delta(detail.get('cache_stats_delta') or {})}", flush=True)
             return mean_sc
 
         fitness = evaluate_pop(population, 0)
@@ -6732,7 +6892,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                         f"({len(cv_splits)} fold) -> re-scoring on {elite_folds} folds",
                         flush=True,
                     )
-                fold_scores, elapsed, _, _ = _evaluate_candidate_cv(
+                fold_scores, elapsed, _, _, _ = _evaluate_candidate_cv(
                     self.estimator, all_params[index], X, y, groups, cv, self.scoring,
                     error_score=float(self.error_score),
                     fold_splits=elite_splits,
@@ -6777,6 +6937,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 self, all_params, all_fold_scores, all_times, X, y,
                 all_fold_times=all_fold_times,
                 all_fold_budget_stopped=all_fold_budget_stopped,
+                all_candidate_details=all_candidate_details,
             )
         finally:
             self.refit = original_refit
@@ -6976,12 +7137,14 @@ class MultiBranchSearchCV(BaseSearchCV):
         all_times = [result[1] for result in results]
         all_fold_times = [result[2] for result in results]
         all_fold_budget_stopped = [result[3] for result in results]
+        all_candidate_details = [result[4] for result in results]
         if self.verbose and int(self.verbose) > 0:
             print(f"[Grid] evaluated {len(all_params)} candidates using {gpu_workers} GPU worker(s)", flush=True)
         return _finalize_search_results(
             self, all_params, all_fold_scores, all_times, X, y,
             all_fold_times=all_fold_times,
             all_fold_budget_stopped=all_fold_budget_stopped,
+            all_candidate_details=all_candidate_details,
         )
 
     def fit(self, X: pd.DataFrame, y: Any, groups: Optional[Any] = None):
@@ -7044,6 +7207,7 @@ class MultiBranchSearchCV(BaseSearchCV):
         all_times: List[float] = []
         all_fold_times: List[List[float]] = []
         all_fold_budget_stopped: List[List[bool]] = []
+        all_candidate_details: List[List[Dict[str, Any]]] = []
         x_obs: List[List[Any]] = []
         y_obs: List[float] = []
         seen_sigs: set = set()
@@ -7055,13 +7219,15 @@ class MultiBranchSearchCV(BaseSearchCV):
             # Checkpoint rows predate per-fold timing: unknown, not zero.
             all_fold_times.append([float("nan")] * len(fold_scores))
             all_fold_budget_stopped.append([False] * len(fold_scores))
+            all_candidate_details.append([_model_timing_details(None) for _ in fold_scores])
             sig = _canonical_candidate_key(params, base_params=base_params)
             seen_sigs.add(sig)
             score_by_sig[sig] = float(np.mean(fold_scores))
             if float(np.mean(fold_scores)) > err_sc:  # never cache failures
                 cache[sig] = (fold_scores, elapsed,
                               [float("nan")] * len(fold_scores),
-                              [False] * len(fold_scores))
+                              [False] * len(fold_scores),
+                              [_model_timing_details(None) for _ in fold_scores])
         done = len(x_obs)
         if done and self.verbose and int(self.verbose) > 0:
             print(f"[Bayes resume] {done} candidates restored from {ckpt}", flush=True)
@@ -7161,7 +7327,7 @@ class MultiBranchSearchCV(BaseSearchCV):
                         for decoded in decoded_batch
                     ]
                 for xp, decoded, sig, result in zip(points, decoded_batch, sigs, results):
-                    fold_scores, elapsed, fold_times, fold_budget_stopped = result
+                    fold_scores, elapsed, fold_times, fold_budget_stopped, fold_details = result
                     mean_sc = float(np.mean(fold_scores))
                     if mean_sc <= err_sc:
                         print(f"[Bayes failure] candidate {done + 1}/{total_iters} scored "
@@ -7180,6 +7346,7 @@ class MultiBranchSearchCV(BaseSearchCV):
                     all_times.append(elapsed)
                     all_fold_times.append(fold_times)
                     all_fold_budget_stopped.append(fold_budget_stopped)
+                    all_candidate_details.append(fold_details)
                     done += 1
                     _save_bayes_search_checkpoint(
                         ckpt, keys, x_obs, y_obs, all_params, all_fold_scores,
@@ -7197,6 +7364,7 @@ class MultiBranchSearchCV(BaseSearchCV):
             self, all_params, all_fold_scores, all_times, X, y,
             all_fold_times=all_fold_times,
             all_fold_budget_stopped=all_fold_budget_stopped,
+            all_candidate_details=all_candidate_details,
         )
 
 HierarchicalBayesSearchCV = MultiBranchSearchCV
@@ -8047,6 +8215,7 @@ class TabularMultiModalClassifier(BaseSequenceClassifier):
         estimator: Optional[Any] = None,
         primary_target: str = "bfrb",
         max_candidate_seconds: Optional[float] = 300.0,
+        max_extraction_seconds: Optional[float] = None,
         invalid_candidate_policy: str = "penalize",
         invalid_candidate_score: float = -1.0,
         random_state: int = 42,
@@ -8056,6 +8225,7 @@ class TabularMultiModalClassifier(BaseSequenceClassifier):
         self.estimator = estimator
         self.primary_target = primary_target
         self.max_candidate_seconds = max_candidate_seconds
+        self.max_extraction_seconds = max_extraction_seconds
         self.invalid_candidate_policy = invalid_candidate_policy
         self.invalid_candidate_score = invalid_candidate_score
         self.random_state = random_state
@@ -8107,19 +8277,32 @@ class TabularMultiModalClassifier(BaseSequenceClassifier):
         W_mat = np.nan_to_num(np.hstack(win_feats), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
         n_feat = W_mat.shape[1]
         out = np.zeros((len(seq_order), n_feat * 2), dtype=np.float32)
-        for i, sid in enumerate(seq_order):
-            pos = groups.get(str(sid))
-            if pos is None or len(pos) == 0:
-                continue
-            sub = W_mat[pos]
-            out[i, :n_feat] = sub.mean(axis=0)
-            out[i, n_feat:] = sub.std(axis=0) if len(sub) > 1 else 0.0
+        order_index = {str(sid): i for i, sid in enumerate(seq_order)}
+        row_index = np.asarray([order_index.get(str(sid), -1) for sid in seq_ids], dtype=np.int32)
+        valid = row_index >= 0
+        counts = np.bincount(row_index[valid], minlength=len(seq_order)).astype(np.float32)
+        sums = np.zeros((len(seq_order), n_feat), dtype=np.float64)
+        sums_sq = np.zeros((len(seq_order), n_feat), dtype=np.float64)
+        np.add.at(sums, row_index[valid], W_mat[valid].astype(np.float64))
+        np.add.at(sums_sq, row_index[valid], np.square(W_mat[valid], dtype=np.float64))
+        nonzero = counts > 0
+        means = np.zeros_like(sums); means[nonzero] = sums[nonzero] / counts[nonzero, None]
+        variance = np.zeros_like(sums)
+        variance[nonzero] = np.maximum(sums_sq[nonzero] / counts[nonzero, None] - np.square(means[nonzero]), 0.0)
+        out[:, :n_feat] = means.astype(np.float32)
+        out[:, n_feat:] = np.sqrt(variance).astype(np.float32)
+        out[counts <= 1, n_feat:] = 0.0
         return out
 
     def fit(self, X: pd.DataFrame, y: Any):
         self.fit_failed_ = False
         self.fit_error_ = None
         self.timed_out_ = False
+        self.extraction_timed_out_ = False
+        self.extraction_cap_seconds_ = self.max_extraction_seconds
+        self.training_cap_seconds_ = self.max_candidate_seconds
+        self.cache_stats_delta_ = {}
+        cache_before = speed_cache_stats_snapshot()
         self.extraction_seconds_ = 0.0
         budget = float(self.max_candidate_seconds) if self.max_candidate_seconds is not None else None
         self.training_budget_seconds_ = budget
@@ -8141,12 +8324,14 @@ class TabularMultiModalClassifier(BaseSequenceClassifier):
                 raise InvalidParams("Need >= 2 classes")
 
             extraction_started_at = time.monotonic()
-            raw = ext.raw_chunks(X)
-            feat = ext.featurize(raw)
-            ext.fit_scalers(feat)
-            scaled = ext.scale(feat)
-            X_tab = self._chunks_to_sequence_matrix(scaled, seq_order)
-            self.extraction_seconds_ = float(time.monotonic() - extraction_started_at)
+            with extraction_deadline_context(self.max_extraction_seconds):
+                raw = ext.raw_chunks(X)
+                feat = ext.featurize(raw)
+                ext.fit_scalers(feat)
+                scaled = ext.scale(feat)
+                X_tab = self._chunks_to_sequence_matrix(scaled, seq_order)
+                self.extraction_seconds_ = float(time.monotonic() - extraction_started_at)
+                check_extraction_deadline("tabular extraction complete")
             y_enc = self.le_.transform(labels.to_numpy())
 
             budget_started_at = time.monotonic()
@@ -8169,11 +8354,22 @@ class TabularMultiModalClassifier(BaseSequenceClassifier):
             self.training_budget_elapsed_seconds_ = float(
                 time.monotonic() - budget_started_at)
             self.estimator_ = est
+            self.cache_stats_delta_ = speed_cache_stats_delta(cache_before, speed_cache_stats_snapshot())
+            self.fit_seconds_ = float(self.training_budget_elapsed_seconds_)
+            self.total_seconds_ = float(self.extraction_seconds_ + self.fit_seconds_)
             return self
         except Exception as exc:
+            self.cache_stats_delta_ = speed_cache_stats_delta(cache_before, speed_cache_stats_snapshot())
+            if isinstance(exc, ExtractionTimeoutError):
+                self.extraction_timed_out_ = True
+                self.extraction_seconds_ = float(exc.elapsed_seconds)
+                self.extraction_cap_seconds_ = float(exc.cap_seconds)
+            self.fit_seconds_ = float(getattr(self, "training_budget_elapsed_seconds_", 0.0))
+            self.total_seconds_ = float(getattr(self, "extraction_seconds_", 0.0) + self.fit_seconds_)
+            self.fit_failed_ = True
+            self.fit_error_ = f"{type(exc).__name__}: {exc}"
             if self.invalid_candidate_policy == "raise":
                 raise
-            self.fit_failed_ = True
             self.fit_error_ = f"{type(exc).__name__}: {exc}"
             warnings.warn(f"Tabular candidate skipped: {self.fit_error_}", RuntimeWarning)
             return self

@@ -81,7 +81,8 @@ def test_notebook_evolution_config():
         assert "tournament_size = 2" in source
         assert "mutation_probability = 0.02" in source
         assert "n_splits = 1" in source
-        assert "max_candidate_seconds = 300" in source
+        assert "evolution_max_candidate_seconds = 150" in source
+        assert "evolution_max_extraction_seconds = 150" in source
         assert "elite_reevaluation_folds = 3" in source
         assert "'estimator__early_stopping_patience': ECat([1])" in source
         assert "'estimator__epochs': ECat([50])" in source

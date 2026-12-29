@@ -151,6 +151,8 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                 # Keith 29 Dec: evolution LR widened for small/Conv1d models;
                 # Bayes keeps 1e-6 to 6e-5.
                 'estimator__learning_rate': "EFloat(1e-06, 0.001, prior='log-uniform')",
+                'estimator__max_candidate_seconds': 'ECat([evolution_max_candidate_seconds])',
+                'estimator__max_extraction_seconds': 'ECat([evolution_max_extraction_seconds])',
             }
             if key in intentional_evo_splits:
                 self.assertEqual(ast.unparse(evo[key]), intentional_evo_splits[key], key)
