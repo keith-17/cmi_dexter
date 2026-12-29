@@ -31,7 +31,7 @@ from scipy import signal as sps
 from scipy.spatial.transform import Rotation
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.metrics import classification_report, f1_score
-from sklearn.model_selection import GroupKFold, GroupShuffleSplit, ParameterGrid, ParameterSampler
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit, KFold, ParameterGrid, ParameterSampler
 from sklearn.preprocessing import LabelEncoder
 
 import torch
@@ -5927,10 +5927,14 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         initial_population: Optional[Sequence[Mapping[str, Any]]] = None,
         checkpoint_path: Optional[str] = None,
         ram_guard_min_available_gb: float = 2.0,
+        elite_reevaluation_folds: int = 0,
+        elite_reevaluation_count: int = 3,
     ):
         self.estimator = estimator
         self.checkpoint_path = checkpoint_path
         self.ram_guard_min_available_gb = ram_guard_min_available_gb
+        self.elite_reevaluation_folds = elite_reevaluation_folds
+        self.elite_reevaluation_count = elite_reevaluation_count
         self.initial_population = initial_population
         self.param_space = param_space if param_space is not None else param_grid
         self.param_grid = param_grid
@@ -6165,11 +6169,101 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             population = next_pop
             fitness = evaluate_pop(population, gen_i)
 
-        return _finalize_search_results(
-            self, all_params, all_fold_scores, all_times, X, y,
-            all_fold_times=all_fold_times,
-            all_fold_budget_stopped=all_fold_budget_stopped,
-        )
+        # Elite re-evaluation (Keith, 29 Dec): search fitness is cheap
+        # (1 fold), so re-score the top distinct elites on more folds
+        # before the final pick. Logged separately from search fitness;
+        # the elite winner, not the 1-fold winner, is refit.
+        self.elite_reevaluation_results_ = []
+        elite_winner_index = None
+        elite_folds = int(self.elite_reevaluation_folds or 0)
+        if elite_folds > len(cv_splits) and all_params:
+            search_means = [float(np.mean(scores)) for scores in all_fold_scores]
+            ranked = sorted(range(len(all_params)), key=lambda i: search_means[i], reverse=True)
+            elite_indices: List[int] = []
+            seen_keys = set()
+            for index in ranked:
+                key = _canonical_candidate_key(all_params[index], base_params=base_params)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                elite_indices.append(index)
+                if len(elite_indices) >= max(1, int(self.elite_reevaluation_count or 1)):
+                    break
+            n_groups = int(pd.Series(groups).nunique()) if groups is not None else 0
+            if groups is not None and n_groups >= elite_folds:
+                elite_splits = list(GroupKFold(n_splits=elite_folds).split(X, y, groups))
+            else:
+                elite_splits = list(KFold(n_splits=elite_folds, shuffle=True,
+                                          random_state=int(self.random_state or 42)).split(X, y))
+            for rank, index in enumerate(elite_indices, start=1):
+                _guard_ram_before_candidate(
+                    f"elite re-evaluation {rank}/{len(elite_indices)}",
+                    min_available_gb=float(self.ram_guard_min_available_gb),
+                )
+                if self.verbose and int(self.verbose) > 0:
+                    print(
+                        f"[Elite re-evaluation {rank}/{len(elite_indices)}] candidate "
+                        f"{index + 1} search_score={search_means[index]:.4f} "
+                        f"({len(cv_splits)} fold) -> re-scoring on {elite_folds} folds",
+                        flush=True,
+                    )
+                fold_scores, elapsed, _, _ = _evaluate_candidate_cv(
+                    self.estimator, all_params[index], X, y, groups, cv, self.scoring,
+                    error_score=float(self.error_score),
+                    fold_splits=elite_splits,
+                    fold_devices=devices if len(devices) > 1 else None,
+                )
+                elite_mean = float(np.mean(fold_scores))
+                self.elite_reevaluation_results_.append({
+                    "candidate_index": int(index),
+                    "search_score": search_means[index],
+                    "search_folds": len(cv_splits),
+                    "elite_fold_scores": [float(v) for v in fold_scores],
+                    "elite_mean_score": elite_mean,
+                    "elite_folds": elite_folds,
+                    "elapsed_seconds": float(elapsed),
+                    "params": dict(all_params[index]),
+                })
+                if self.verbose and int(self.verbose) > 0:
+                    print(
+                        f"[Elite re-evaluation {rank}/{len(elite_indices)}] candidate "
+                        f"{index + 1} elite_score={elite_mean:.4f} over {elite_folds} folds "
+                        f"fold_scores={[round(float(v), 4) for v in fold_scores]}",
+                        flush=True,
+                    )
+            if self.elite_reevaluation_results_:
+                winner = max(self.elite_reevaluation_results_,
+                             key=lambda row: row["elite_mean_score"])
+                elite_winner_index = int(winner["candidate_index"])
+                self.elite_best_score_ = float(winner["elite_mean_score"])
+                if self.verbose and int(self.verbose) > 0:
+                    print(
+                        f"[Elite re-evaluation] final pick candidate "
+                        f"{elite_winner_index + 1} elite_score={self.elite_best_score_:.4f} "
+                        f"over {elite_folds} folds (separate from search fitness)",
+                        flush=True,
+                    )
+
+        original_refit = self.refit
+        if elite_winner_index is not None and original_refit and not callable(original_refit):
+            self.refit = False  # refit elite winner below, not 1-fold winner
+        try:
+            result = _finalize_search_results(
+                self, all_params, all_fold_scores, all_times, X, y,
+                all_fold_times=all_fold_times,
+                all_fold_budget_stopped=all_fold_budget_stopped,
+            )
+        finally:
+            self.refit = original_refit
+        if elite_winner_index is not None:
+            self.search_best_score_ = float(self.best_score_)
+            self.best_index_ = int(elite_winner_index)
+            self.best_params_ = dict(all_params[elite_winner_index])
+            self.best_score_ = float(self.elite_best_score_)
+            if original_refit and not callable(original_refit):
+                self.best_estimator_ = clone(self.estimator).set_params(**self.best_params_)
+                self.best_estimator_.fit(X, y)
+        return result
 
 # Inherits predict / predict_proba / score from BaseSearchCV via BaseGASearchCV
 GASearchCV = MultiBranchGASearchCV
