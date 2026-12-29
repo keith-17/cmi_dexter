@@ -118,10 +118,21 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
         self.assertEqual(ast.literal_eval(bayes['estimator__extractor__problematic_features_threshold'].args[0].elts[0]), 6)
         self.assertEqual(set(bayes), set(evo))
         for key in bayes:
-            if key == 'estimator__early_stopping_patience':
+            intentional_evo_splits = {
                 # Keith 29 Dec: evolution patience 1 (early stopping enabled, max 50 epochs,
                 # cosine LR); Bayes keeps patience 5. Intentional split.
-                self.assertEqual(ast.unparse(evo[key]), 'ECat([1])', key)
+                'estimator__early_stopping_patience': 'ECat([1])',
+                # Keith 29 Dec: evolution size genes are integer ranges so lean models
+                # are in the gene pool; Bayes/grid keep categorical lists.
+                'estimator__branch_filters': 'EInt(50, 800)',
+                'estimator__branch_depth': 'EInt(1, 4)',
+                'estimator__branch_units': 'EInt(50, 800)',
+                'estimator__tof_spatial_filters': 'EInt(50, 500)',
+                'estimator__fusion_units': 'EInt(50, 600)',
+                'estimator__dense_units': 'EInt(10, 500)',
+            }
+            if key in intentional_evo_splits:
+                self.assertEqual(ast.unparse(evo[key]), intentional_evo_splits[key], key)
                 continue
             expected = (ast.unparse(bayes[key])
                         .replace('Categorical(', 'ECat(')
