@@ -21,6 +21,7 @@ import math
 import os
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -66,19 +67,23 @@ def _sanitise_fp32(t):
     """FP32 sanitise before AMP: no NaN/inf, clamp inside FP16 range (<65504)."""
     return torch.nan_to_num(t.float(), nan=0.0, posinf=1e4, neginf=-1e4).clamp(-1e4, 1e4)
 
-# Point 3: module-level caches (extractors are cloned per candidate, so an
-# instance cache would never hit). Keyed by data fingerprint + extractor
-# settings; arrays copied in/out so downstream mutation cannot poison.
-# Bounded LRU ring (29 Dec 2026): evolution v6 died RAM OOM in generation 1
-# because this cache grew by one deep copy per extractor configuration and
-# never evicted. Oldest entries now fall out past the hard entry limit;
-# a hit refreshes recency. Default 4 = raw+featurised for train+validation
-# of the current candidate configuration. Override via environment.
+# Point 3: module-level per-sensor caches (extractors are cloned per
+# candidate, so an instance cache would never hit). Raw extraction is cached
+# per branch (imu = acc+rotation, thm, tof) and static features per source /
+# descriptor branch / domain family, so changing one sensor setting reuses
+# the other sensors. Cached arrays are frozen and shared without copying;
+# mutation raises instead of poisoning the cache. Bounded by entry count
+# and total bytes with LRU eviction (29 Dec 2026: evolution v6 died RAM OOM
+# because the old whole-candidate cache grew without eviction; v8 then
+# re-extracted every sensor whenever any extractor gene changed).
 _SPEED_CACHE: "_OrderedDict[str, Any]" = _OrderedDict()
-_SPEED_CACHE_LOCK = _threading.Lock()
-SPEED_CACHE_MAX_ENTRIES = max(1, int(os.environ.get("CMI_SPEED_CACHE_MAX_ENTRIES", "4")))
-SPEED_CACHE_STATS = {"raw_hit": 0, "raw_miss": 0, "feat_hit": 0, "feat_miss": 0, "evictions": 0}
-CACHE_VERSION = "speed-v4-bounded-lru-2026-12-29"  # bump invalidates all cache keys + stale Bayes checkpoints
+_SPEED_CACHE_SIZES: Dict[str, int] = {}
+_SPEED_CACHE_BYTES = 0
+_SPEED_CACHE_LOCK = _threading.RLock()
+SPEED_CACHE_MAX_ENTRIES = max(1, int(os.environ.get("CMI_SPEED_CACHE_MAX_ENTRIES", "128")))
+SPEED_CACHE_MAX_BYTES = int(float(os.environ.get("CMI_SPEED_CACHE_MAX_GB", "6")) * (1024 ** 3))
+SPEED_CACHE_STATS: Dict[str, int] = {"evictions": 0, "bypassed_oversize": 0}
+CACHE_VERSION = "speed-v5-per-sensor-2026-12-29"  # bump invalidates cache keys + stale Bayes checkpoints
 
 def _stable_repr(obj: Any) -> str:
     if isinstance(obj, Mapping):
@@ -89,11 +94,66 @@ def _stable_repr(obj: Any) -> str:
         return f"ndarray{obj.shape}{obj.dtype}:{hashlib.sha256(np.ascontiguousarray(obj).tobytes()).hexdigest()}"
     return repr(obj)
 
+def _hash_parts(parts: Sequence[Any]) -> str:
+    digest = hashlib.blake2b(digest_size=20)
+    for part in parts:
+        if isinstance(part, np.ndarray):
+            array = np.ascontiguousarray(part)
+            digest.update(str(array.shape).encode())
+            digest.update(str(array.dtype).encode())
+            digest.update(memoryview(array).cast("B"))
+        else:
+            digest.update(_stable_repr(part).encode())
+        digest.update(b"|")
+    return digest.hexdigest()
+
 def _frame_fingerprint(X: pd.DataFrame) -> str:
     h = hashlib.sha256()
     h.update(str(list(X.columns)).encode()); h.update(str(X.shape).encode())
     h.update(pd.util.hash_pandas_object(X, index=True).to_numpy().tobytes())
     return h.hexdigest()
+
+def _column_digest(X: pd.DataFrame, column: str) -> bytes:
+    series = X[column]
+    digest = hashlib.blake2b(digest_size=20)
+    digest.update(_stable_repr((column, str(series.dtype), len(series))).encode())
+    try:
+        values = series.to_numpy(copy=False)
+    except (TypeError, ValueError):
+        values = series.to_numpy(dtype=object)
+    if values.dtype == object:
+        digest.update(pd.util.hash_pandas_object(series, index=False).to_numpy().tobytes())
+    elif values.flags.c_contiguous:
+        digest.update(memoryview(values).cast("B"))
+    else:
+        digest.update(np.ascontiguousarray(values).tobytes())
+    return digest.digest()
+
+def _columns_fingerprint(X: pd.DataFrame, columns: Sequence[str]) -> str:
+    """Content fingerprint of only ``columns`` (missing columns recorded).
+
+    Per-column digests are combined in column order; large blocks hash in
+    parallel threads (hashlib releases the GIL on large buffers) with no
+    byte copies for contiguous columns.
+    """
+    present = [column for column in columns if column in X.columns]
+    digest = hashlib.blake2b(digest_size=20)
+    digest.update(_stable_repr((list(columns), present, len(X))).encode())
+    total_bytes = sum(int(X[column].memory_usage(index=False, deep=False))
+                      for column in present)
+    if len(present) > 8 and total_bytes > 8 * 1024 * 1024:
+        workers = min(8, os.cpu_count() or 1, len(present))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            column_digests = list(executor.map(
+                lambda column: _column_digest(X, column), present))
+    else:
+        column_digests = [_column_digest(X, column) for column in present]
+    for column_digest in column_digests:
+        digest.update(column_digest)
+    return digest.hexdigest()
+
+def _array_fingerprint(array: Any) -> str:
+    return _hash_parts([np.asarray(array)])
 
 def _chunks_fingerprint(chunks: Mapping[str, Any]) -> str:
     h = hashlib.sha256()
@@ -106,54 +166,97 @@ def _chunks_fingerprint(chunks: Mapping[str, Any]) -> str:
         h.update(np.ascontiguousarray(chunks["present"]).tobytes())
     return h.hexdigest()
 
-def _copy_chunks(chunks: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy chunk arrays; share immutable metadata instead of deepcopying it.
+def _freeze_value(value: Any) -> Any:
+    """Copy arrays once, freeze them, and copy containers for cache storage."""
+    if isinstance(value, np.ndarray):
+        frozen = np.array(value, copy=True)
+        frozen.flags.writeable = False
+        return frozen
+    if isinstance(value, dict):
+        return {key: _freeze_value(item) for key, item in value.items()
+                if key != "_staged"}
+    if isinstance(value, list):
+        return [_freeze_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_freeze_value(item) for item in value)
+    return value
 
-    Arrays must be copied: downstream code mutates branch/static arrays in
-    place (permutation importance, augmentation staging), so sharing them
-    would poison the cache. Metadata (channel names, rates, manifests) is
-    only read after extraction, so shallow copies are safe and avoid the
-    old per-entry deepcopy of everything.
-    """
-    out = {}
-    for k, v in chunks.items():
-        if k == "_staged":
-            continue
-        if isinstance(v, dict):
-            out[k] = {kk: (vv.copy() if isinstance(vv, np.ndarray) else vv)
-                      for kk, vv in v.items()}
-        elif isinstance(v, np.ndarray):
-            out[k] = v.copy()
-        elif isinstance(v, list):
-            out[k] = list(v)
-        else:
-            out[k] = v
-    return out
+def _shared_value(value: Any) -> Any:
+    """Container copy sharing frozen cached arrays (no array copy)."""
+    if isinstance(value, dict):
+        return {key: _shared_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_shared_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_shared_value(item) for item in value)
+    return value
+
+def _value_nbytes(value: Any, seen_ids: Optional[set] = None) -> int:
+    if seen_ids is None:
+        seen_ids = set()
+    if isinstance(value, np.ndarray):
+        if id(value) in seen_ids:
+            return 0
+        seen_ids.add(id(value))
+        return int(value.nbytes) + 128
+    if isinstance(value, Mapping):
+        return 128 + sum(_value_nbytes(item, seen_ids) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return 64 + sum(_value_nbytes(item, seen_ids) for item in value)
+    return 64
+
+def _copy_chunks(chunks: Dict[str, Any]) -> Dict[str, Any]:
+    """Legacy helper: frozen cache copy of a chunk dict."""
+    return _freeze_value(chunks)
+
+def _cache_stat(kind: str, hit: bool) -> None:
+    stat_key = f"{kind}_{'hit' if hit else 'miss'}"
+    SPEED_CACHE_STATS[stat_key] = SPEED_CACHE_STATS.get(stat_key, 0) + 1
 
 def _cache_get(key: str, kind: str):
     with _SPEED_CACHE_LOCK:
         hit = key in _SPEED_CACHE
-        SPEED_CACHE_STATS[f"{kind}_{'hit' if hit else 'miss'}"] += 1
+        _cache_stat(kind, hit)
         if not hit:
             return None
         _SPEED_CACHE.move_to_end(key)  # LRU: a hit makes this entry newest
-        return _copy_chunks(_SPEED_CACHE[key])
+        return _shared_value(_SPEED_CACHE[key])
 
 def _cache_put(key: str, value: Dict[str, Any]) -> None:
+    global _SPEED_CACHE_BYTES
+    frozen = _freeze_value(value)
+    size = _value_nbytes(frozen)
     with _SPEED_CACHE_LOCK:
-        _SPEED_CACHE[key] = _copy_chunks(value)
+        if size > max(1, int(SPEED_CACHE_MAX_BYTES)):
+            SPEED_CACHE_STATS["bypassed_oversize"] += 1
+            return value
+        if key in _SPEED_CACHE:
+            _SPEED_CACHE_BYTES -= _SPEED_CACHE_SIZES.pop(key, 0)
+        _SPEED_CACHE[key] = frozen
+        _SPEED_CACHE_SIZES[key] = size
+        _SPEED_CACHE_BYTES += size
         _SPEED_CACHE.move_to_end(key)
-        while len(_SPEED_CACHE) > max(1, int(SPEED_CACHE_MAX_ENTRIES)):
-            _SPEED_CACHE.popitem(last=False)  # evict oldest (ring buffer)
+        while (len(_SPEED_CACHE) > max(1, int(SPEED_CACHE_MAX_ENTRIES))
+               or _SPEED_CACHE_BYTES > max(1, int(SPEED_CACHE_MAX_BYTES))):
+            evicted_key, _ = _SPEED_CACHE.popitem(last=False)
+            _SPEED_CACHE_BYTES -= _SPEED_CACHE_SIZES.pop(evicted_key, 0)
             SPEED_CACHE_STATS["evictions"] += 1
+        return _shared_value(frozen)
 
 def _speed_cache_size() -> int:
     with _SPEED_CACHE_LOCK:
         return len(_SPEED_CACHE)
 
+def _speed_cache_bytes() -> int:
+    with _SPEED_CACHE_LOCK:
+        return int(_SPEED_CACHE_BYTES)
+
 def _clear_speed_cache() -> None:
+    global _SPEED_CACHE_BYTES
     with _SPEED_CACHE_LOCK:
         _SPEED_CACHE.clear()
+        _SPEED_CACHE_SIZES.clear()
+        _SPEED_CACHE_BYTES = 0
 
 def _ram_status_gb() -> Tuple[Optional[float], Optional[float]]:
     """(process peak RSS GB, system available RAM GB); None when unknown."""
@@ -181,7 +284,9 @@ def _format_ram_status() -> str:
     process_text = f"{process_gb:.2f}GB" if process_gb is not None else "unknown"
     available_text = f"{available_gb:.2f}GB" if available_gb is not None else "unknown"
     return (f"process_peak={process_text} available={available_text} "
-            f"speed_cache_entries={_speed_cache_size()}/{SPEED_CACHE_MAX_ENTRIES}")
+            f"speed_cache_entries={_speed_cache_size()}/{SPEED_CACHE_MAX_ENTRIES} "
+            f"speed_cache_gb={_speed_cache_bytes() / (1024 ** 3):.2f}/"
+            f"{SPEED_CACHE_MAX_BYTES / (1024 ** 3):.2f}")
 
 def _guard_ram_before_candidate(label: str, min_available_gb: float = 2.0) -> bool:
     """Clear the speed cache before a candidate if free RAM is low.
@@ -1023,138 +1128,328 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             out[:, idx] = X[present_cols].to_numpy(dtype=np.float64, copy=False)
         return out
 
-    def raw_chunks(self, X: pd.DataFrame) -> Dict[str, Any]:
-        """Cached wrapper (point 3) around _raw_chunks_impl."""
-        params = {k: v for k, v in self.get_params(deep=True).items()
-                  if not (k.startswith(("static", "signal_descriptors", "tsfel", "tsfresh"))
-                          or k.endswith("_features") or k in {
-                              "extra_feature_families", "scaling_mode", "descriptor_naming",
-                              "sequence_aggregation_features", "window_seconds_list", "static_clip"})}
-        key = "raw:" + hashlib.sha256((CACHE_VERSION + _frame_fingerprint(X) + _stable_repr(params)).encode()).hexdigest()
-        hit = _cache_get(key, "raw")
-        if hit is not None:
-            return hit
-        out = self._raw_chunks_impl(X)
-        _cache_put(key, out)
-        return out
+    def _shared_cache_params(self, primary_mod: str) -> Dict[str, Any]:
+        return {
+            "sequence_col": self.sequence_col, "counter_col": self.counter_col,
+            "row_sampling_rate": self.row_sampling_rate,
+            "align_mode": self.align_mode, "resample_method": self.resample_method,
+            "window_seconds": self.window_seconds, "stride_ratio": self.stride_ratio,
+            "final_window_mode": self.final_window_mode,
+            "max_windows_per_sequence": self.max_windows_per_sequence,
+            "window_cap_policy": self.window_cap_policy,
+            "filter_problematic_sequences": self.filter_problematic_sequences,
+            "ideal_skew_threshold": self.ideal_skew_threshold,
+            "problematic_features_threshold": self.problematic_features_threshold,
+            "canonicalize_handedness": self.canonicalize_handedness,
+            "handedness_col": self.handedness_col,
+            "fix_upside_down_orientation": self.fix_upside_down_orientation,
+            "primary_mod": primary_mod,
+            "primary_native_rate": getattr(self, f"{primary_mod}_native_sampling_rate"),
+            "primary_target_rate": getattr(self, f"{primary_mod}_target_sampling_rate"),
+        }
 
-    def _raw_chunks_impl(self, X: pd.DataFrame) -> Dict[str, Any]:
-        """Per-modality window tensors from raw rows (no static features, unscaled)."""
+    def _branch_cache_params(self, branch: str) -> Dict[str, Any]:
+        if branch == "imu":
+            options = self.signal_descriptor_options()
+            descriptor_plan = None
+            if options is not None:
+                descriptor_plan = {
+                    "motion_stats": options.motion_stats,
+                    "spectral_stats": options.spectral_stats,
+                    "signal": options.signal,
+                    "periodicity": options.periodicity,
+                    "quality": options.quality,
+                }
+            return {
+                "imu_native_sampling_rate": self.imu_native_sampling_rate,
+                "rot_native_sampling_rate": self.rot_native_sampling_rate,
+                "imu_target_sampling_rate": self.imu_target_sampling_rate,
+                "rot_target_sampling_rate": self.rot_target_sampling_rate,
+                "acc_modes": self.acc_modes,
+                "use_acc_magnitude": self.use_acc_magnitude,
+                "use_linear_acc_magnitude": self.use_linear_acc_magnitude,
+                "rotation_modes": self.rotation_modes,
+                "fix_quaternion_sign": self.fix_quaternion_sign,
+                "linear_acc_mode": self.linear_acc_mode,
+                "use_highpass_fallback": self.use_highpass_fallback,
+                "highpass_hz": self.highpass_hz,
+                "world_frame_acc": self.world_frame_acc,
+                "quat_continuity_mode": self.quat_continuity_mode,
+                "imu_feature_preset": self.imu_feature_preset,
+                "linear_acc_frame": self.linear_acc_frame,
+                "lag_diff_scales": self.lag_diff_scales,
+                "filter_mode": self.filter_mode,
+                "baseline_mode": self.baseline_mode,
+                "static_channels": self.static_channels,
+                "orientation_features": self.orientation_features,
+                "descriptor_plan": descriptor_plan,
+                "channel_names": self._imu_plan()[0],
+            }
+        if branch == "thm":
+            return {
+                "thm_native_sampling_rate": self.thm_native_sampling_rate,
+                "thm_target_sampling_rate": self.thm_target_sampling_rate,
+                "thm_modes": self.thm_modes,
+                "filter_mode": self.filter_mode,
+                "baseline_mode": self.baseline_mode,
+                "channel_names": self.channel_names().get("thm", []),
+            }
+        return {
+            "tof_native_sampling_rate": self.tof_native_sampling_rate,
+            "tof_target_sampling_rate": self.tof_target_sampling_rate,
+            "tof_modes": self.tof_modes,
+            "tof_fill_mode": self.tof_fill_mode,
+            "tof_diff_mode": self.tof_diff_mode,
+            "tof_spike_threshold": self.tof_spike_threshold,
+            "tof_invalid_sentinels": self.tof_invalid_sentinels,
+            "channel_names": self.channel_names().get("tof", []),
+        }
+
+    def _raw_cache_keys(self, X: pd.DataFrame, rates: Dict[str, float]):
+        primary_mod = "imu" if "imu" in rates else next(iter(rates))
+        shared_columns = [self.sequence_col, self.counter_col]
+        if self.canonicalize_handedness:
+            shared_columns.append(self.handedness_col)
+        if self.fix_upside_down_orientation:
+            shared_columns += ["subject"] + ACC_COLUMNS + ROT_COLUMNS
+        if self.filter_problematic_sequences:
+            shared_columns += ACC_COLUMNS + ROT_COLUMNS
+        shared_key = _hash_parts([
+            CACHE_VERSION, "shared", self._shared_cache_params(primary_mod),
+            _columns_fingerprint(X, shared_columns),
+        ])
+        sensor_columns = {
+            "imu": ACC_COLUMNS + ROT_COLUMNS,
+            "thm": THM_COLUMNS,
+            "tof": TOF_COLUMNS,
+        }
+        wanted = list(rates) if "imu" in rates else ["imu"] + list(rates)
+        branch_keys = {}
+        for branch in wanted:
+            branch_keys[branch] = _hash_parts([
+                CACHE_VERSION, "branch", branch, shared_key,
+                self._branch_cache_params(branch),
+                _columns_fingerprint(X, sensor_columns[branch]),
+            ])
+        layout_key = _hash_parts([CACHE_VERSION, "layout", shared_key])
+        return layout_key, branch_keys
+
+    def raw_chunks(self, X: pd.DataFrame) -> Dict[str, Any]:
+        """Per-sensor cached raw windows.
+
+        Changing one sensor gene (for example ``tof_modes``) reuses the
+        cached imu and thm branches; model, dropout, learning-rate, batch
+        and augmentation parameters never enter these keys.
+        """
         self.validate()
         if self.sequence_col not in X:
             raise ValueError(f"X must contain {self.sequence_col!r}")
+        rates = self.branch_rates()
+        layout_key, branch_keys = self._raw_cache_keys(X, rates)
+        layout = _cache_get(layout_key, "layout")
+        entries = {
+            branch: _cache_get(key, f"branch_{branch}")
+            for branch, key in branch_keys.items()
+        }
+        if layout is None or any(entry is None for entry in entries.values()):
+            computed_layout, computed_entries = self._compute_raw_entries(
+                X, rates,
+                wanted_branches=[b for b, e in entries.items() if e is None],
+                need_layout=layout is None,
+            )
+            if layout is None:
+                layout = _cache_put(layout_key, computed_layout)
+            for branch, entry in computed_entries.items():
+                entries[branch] = _cache_put(branch_keys[branch], entry)
+        return self._assemble_raw_chunks(layout, entries, rates, branch_keys, layout_key)
+
+    def _raw_chunks_impl(self, X: pd.DataFrame) -> Dict[str, Any]:
+        """Uncached per-modality window tensors (no static features, unscaled)."""
+        self.validate()
+        if self.sequence_col not in X:
+            raise ValueError(f"X must contain {self.sequence_col!r}")
+        rates = self.branch_rates()
+        wanted = list(rates) if "imu" in rates else ["imu"] + list(rates)
+        layout, entries = self._compute_raw_entries(
+            X, rates, wanted_branches=wanted, need_layout=True)
+        return self._assemble_raw_chunks(layout, entries, rates, {}, "")
+
+    def _assemble_raw_chunks(self, layout, entries, rates, branch_keys, layout_key):
+        n_windows = len(layout["sequence_ids"])
+        present = np.zeros((n_windows, 3), dtype=bool)
+        present[:, 0] = entries["imu"]["present"]
+        if "thm" in rates:
+            present[:, 1] = entries["thm"]["present"]
+        if "tof" in rates:
+            present[:, 2] = entries["tof"]["present"]
+        chunks = {
+            "branches": {name: entries[name]["array"] for name in rates},
+            "masks": {name: entries[name]["mask"] for name in rates},
+            "present": present,
+            "sequence_ids": layout["sequence_ids"],
+            "window_index": layout["window_index"],
+            "window_starts_s": layout["window_starts_s"],
+            "sequence_durations_s": layout["sequence_durations_s"],
+            "thm_seq_baseline": (
+                entries["thm"]["thm_seq_baseline"] if "thm" in rates
+                else np.full(n_windows, np.nan, dtype=np.float64)),
+            "channel_names": {
+                name: list(entries[name]["channel_names"]) for name in rates},
+            "rates": dict(rates),
+            "obs_axes": entries["imu"]["obs_axes"],
+            "q_obs": entries["imu"]["q_obs"],
+            "row_present": entries["imu"]["row_present"],
+            "_branch_keys": {name: branch_keys[name] for name in rates if name in branch_keys},
+            "_layout_key": layout_key,
+        }
+        if "thm" in rates:
+            chunks["obs_thm"] = entries["thm"]["obs"]
+        if "tof" in rates:
+            chunks["obs_tof"] = entries["tof"]["obs"]
+        return chunks
+
+    def _compute_raw_entries(self, X, rates, wanted_branches, need_layout):
+        work_df = X
         if self.filter_problematic_sequences:
             problematic_filter = ProblematicSequenceFilter(
                 ideal_skew_threshold=self.ideal_skew_threshold,
                 problematic_features_threshold=self.problematic_features_threshold,
                 sequence_col=self.sequence_col,
             ).fit(X)
-            X = problematic_filter.transform(X)
-            if X.empty:
+            work_df = problematic_filter.transform(X)
+            if work_df.empty:
                 raise InvalidParams("Problematic-sequence filtering removed every input row")
-        flip_subjects = detect_upside_down_subjects(X) if self.fix_upside_down_orientation else ()
+        flip_subjects = detect_upside_down_subjects(work_df) if self.fix_upside_down_orientation else ()
         if self.canonicalize_handedness or flip_subjects:
             work_df = canonicalize_handedness_frame(
-                X,
+                work_df,
                 handedness_col=self.handedness_col if self.canonicalize_handedness else "__disabled__",
                 mount_flip_subjects=flip_subjects,
             )
-        else:
-            work_df = X
-        names = self.channel_names()
-        rates = self.branch_rates()
-        wins = self.window_lengths()
         groups = work_df.groupby(self.sequence_col, sort=False).indices
-
         counter_all = (
             pd.to_numeric(work_df[self.counter_col], errors="coerce").to_numpy(dtype=np.float64, copy=False)
             if self.counter_col in work_df.columns else None
         )
-        acc_all = self._extract_column_block(work_df, ACC_COLUMNS)
-        rot_all = self._extract_column_block(work_df, ROT_COLUMNS)
-        thm_all = self._extract_column_block(work_df, THM_COLUMNS) if "thm" in rates else None
-        tof_all = self._extract_column_block(work_df, TOF_COLUMNS) if "tof" in rates else None
-
-        acc = {name: [] for name in rates}
-        mask = {name: [] for name in rates}
-        extra = {"obs_axes": [], "q_obs": [], "row_present": [], "obs_thm": [], "obs_tof": []}
-        present, seq_ids, win_idx, win_starts_s, seq_durs_s, thm_seq_bases = [], [], [], [], [], []
         primary_mod = "imu" if "imu" in rates else next(iter(rates))
-        fs_primary = rates[primary_mod]
-        stride_primary = max(1, int(round(wins[primary_mod] * float(self.stride_ratio))))
+        sequence_layouts = []
+        starts_by_sequence = []
+        seq_ids, win_idx, win_starts_s, seq_durs_s = [], [], [], []
         for seq_id, positions in groups.items():
-            prepared = self._prepare_sequence_arrays(
-                counter_seq=counter_all[positions] if counter_all is not None else None,
-                acc_seq=acc_all[positions],
-                rot_seq=rot_all[positions],
-                thm_seq=thm_all[positions] if thm_all is not None else None,
-                tof_seq=tof_all[positions] if tof_all is not None else None,
-                n_seq_rows=len(positions),
+            layout = self._sequence_layout(
+                counter_all[positions] if counter_all is not None else None,
+                len(positions),
             )
-            n_primary = len(prepared[primary_mod])
-            seq_dur = float(n_primary) / fs_primary
+            sequence_layouts.append(layout)
+            n_primary = self._primary_length(layout["n_rows"], primary_mod, rates)
             starts = window_starts(
-                n_primary, wins[primary_mod], stride_primary,
-                self.final_window_mode, self.max_windows_per_sequence, self.window_cap_policy)
-            for k, s_prim in enumerate(starts):
-                t0 = s_prim / fs_primary
-                for name in rates:
-                    arr = prepared[name]
-                    start = int(round(t0 * rates[name]))
-                    seg = arr[start:start + wins[name]]
-                    out = np.zeros((wins[name], arr.shape[1]), dtype=np.float32)
-                    out[:len(seg)] = seg
-                    m = np.zeros(wins[name], dtype=bool)
-                    m[:len(seg)] = True
-                    acc[name].append(out)
-                    mask[name].append(m)
-                fs_imu_obs = rates.get("imu", positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate"))
-                win_imu_obs = wins.get("imu", seconds_to_samples(self.window_seconds, fs_imu_obs))
-                for key, src_key in (("obs_axes", "obs_axes"), ("q_obs", "q_obs"), ("row_present", "row_present")):
-                    arr = prepared[src_key]
-                    start = int(round(t0 * fs_imu_obs))
-                    seg = arr[start:start + win_imu_obs]
-                    out = np.zeros((win_imu_obs,) + arr.shape[1:], dtype=bool)
-                    out[:len(seg)] = seg
-                    extra[key].append(out)
-                for key, name in (("obs_thm", "thm"), ("obs_tof", "tof")):
-                    if name in rates:
-                        arr = prepared[key]
-                        start = int(round(t0 * rates[name]))
-                        seg = arr[start:start + wins[name]]
-                        out = np.zeros(wins[name], dtype=bool)
-                        out[:len(seg)] = seg
-                        extra[key].append(out)
-                flags = [bool(prepared["present"]["imu"]),
-                         bool(prepared["present"]["thm"]) and "thm" in rates,
-                         bool(prepared["present"]["tof"]) and "tof" in rates]
-                present.append(flags)
+                n_primary, self.window_lengths()[primary_mod],
+                max(1, int(round(self.window_lengths()[primary_mod] * float(self.stride_ratio)))),
+                self.final_window_mode, self.max_windows_per_sequence,
+                self.window_cap_policy)
+            starts_by_sequence.append(starts)
+            for k, start_primary in enumerate(starts):
                 seq_ids.append(seq_id)
                 win_idx.append(k)
-                win_starts_s.append(float(t0))
-                seq_durs_s.append(seq_dur)
-                thm_seq_bases.append(float(prepared.get("thm_seq_baseline", np.nan)))
-        chunks = {
-            "branches": {n: np.stack(v) for n, v in acc.items()},
-            "masks": {n: np.stack(v) for n, v in mask.items()},
-            "present": np.asarray(present, dtype=bool).reshape(-1, 3),
-            "sequence_ids": np.asarray(seq_ids), "window_index": np.asarray(win_idx),
-            "window_starts_s": np.asarray(win_starts_s, dtype=np.float64),
-            "sequence_durations_s": np.asarray(seq_durs_s, dtype=np.float64),
-            "thm_seq_baseline": np.asarray(thm_seq_bases, dtype=np.float64),
-            "channel_names": names, "rates": dict(rates),
-            "obs_axes": np.stack(extra["obs_axes"]), "q_obs": np.stack(extra["q_obs"]),
-            "row_present": np.stack(extra["row_present"]),
+                win_starts_s.append(float(start_primary / rates[primary_mod]))
+                seq_durs_s.append(float(n_primary) / rates[primary_mod])
+        layout_entry = None
+        if need_layout:
+            layout_entry = {
+                "sequence_ids": np.asarray(seq_ids),
+                "window_index": np.asarray(win_idx),
+                "window_starts_s": np.asarray(win_starts_s, dtype=np.float64),
+                "sequence_durations_s": np.asarray(seq_durs_s, dtype=np.float64),
+            }
+        entries = {}
+        for branch in wanted_branches:
+            entries[branch] = self._compute_branch_entry(
+                branch, work_df, groups, sequence_layouts, starts_by_sequence, rates)
+        return layout_entry, entries
+
+    def _primary_length(self, n_rows: int, primary_mod: str, rates) -> int:
+        if n_rows == 0:
+            return 0
+        native = float(getattr(self, f"{primary_mod}_native_sampling_rate"))
+        source_rate = positive_rate(self.row_sampling_rate) if self.align_mode == "time" else native
+        target_rate = rates[primary_mod]
+        if source_rate == target_rate:
+            return int(n_rows)
+        ratio = rate_ratio(source_rate, target_rate)
+        return max(1, int(round(n_rows * float(ratio))))
+
+    def _compute_branch_entry(self, branch, work_df, groups, sequence_layouts,
+                              starts_by_sequence, rates):
+        if branch == "imu":
+            acc_all = self._extract_column_block(work_df, ACC_COLUMNS)
+            rot_all = self._extract_column_block(work_df, ROT_COLUMNS)
+            thm_all = tof_all = None
+        elif branch == "thm":
+            acc_all = rot_all = tof_all = None
+            thm_all = self._extract_column_block(work_df, THM_COLUMNS)
+        else:
+            acc_all = rot_all = thm_all = None
+            tof_all = self._extract_column_block(work_df, TOF_COLUMNS)
+        branch_rate = rates.get(
+            branch,
+            positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate"))
+        window_length = seconds_to_samples(self.window_seconds, branch_rate)
+        arrays, masks, present_flags = [], [], []
+        obs_axes_list, q_obs_list, row_present_list, obs_list, baselines = [], [], [], [], []
+        for (_, positions), layout, starts in zip(
+                groups.items(), sequence_layouts, starts_by_sequence):
+            if branch == "imu":
+                prepared = self._prepare_imu(layout, acc_all[positions], rot_all[positions])
+            elif branch == "thm":
+                prepared = self._prepare_thm(layout, thm_all[positions], rates["thm"])
+            else:
+                prepared = self._prepare_tof(layout, tof_all[positions], rates["tof"])
+            present_flags.extend([bool(prepared["present"])] * len(starts))
+            for start_primary in starts:
+                start = int(round(
+                    (start_primary / rates["imu" if "imu" in rates else next(iter(rates))])
+                    * branch_rate))
+                segment = prepared["array"][start:start + window_length]
+                window = np.zeros((window_length, prepared["array"].shape[1]), dtype=np.float32)
+                window[:len(segment)] = segment
+                if not prepared["present"]:
+                    window[:] = 0.0
+                arrays.append(window)
+                mask = np.zeros(window_length, dtype=bool)
+                mask[:len(segment)] = True
+                masks.append(mask)
+                if branch == "imu":
+                    for key, collected in (
+                            ("obs_axes", obs_axes_list), ("q_obs", q_obs_list),
+                            ("row_present", row_present_list)):
+                        obs_segment = prepared[key][start:start + window_length]
+                        obs_window = np.zeros(
+                            (window_length,) + prepared[key].shape[1:], dtype=bool)
+                        obs_window[:len(obs_segment)] = obs_segment
+                        collected.append(obs_window)
+                else:
+                    obs_segment = prepared["obs"][start:start + window_length]
+                    obs_window = np.zeros(window_length, dtype=bool)
+                    obs_window[:len(obs_segment)] = obs_segment
+                    obs_list.append(obs_window)
+                    if branch == "thm":
+                        baselines.append(float(prepared["thm_seq_baseline"]))
+        entry = {
+            "array": np.stack(arrays) if arrays else np.zeros((0, window_length, 0), dtype=np.float32),
+            "mask": np.stack(masks) if masks else np.zeros((0, window_length), dtype=bool),
+            "present": np.asarray(present_flags, dtype=bool),
+            "channel_names": list(self.channel_names().get(branch, self._imu_plan()[0])),
+            "rate": float(branch_rate),
         }
-        for key in ("obs_thm", "obs_tof"):
-            if extra[key]:
-                chunks[key] = np.stack(extra[key])
-        # a modality that is absent for a window carries zeros, never stale values
-        for j, name in enumerate(MODALITIES):
-            if name in chunks["branches"]:
-                absent = ~chunks["present"][:, j]
-                chunks["branches"][name][absent] = 0.0
-        return chunks
+        if branch == "imu":
+            entry["obs_axes"] = np.stack(obs_axes_list)
+            entry["q_obs"] = np.stack(q_obs_list)
+            entry["row_present"] = np.stack(row_present_list)
+        else:
+            entry["obs"] = np.stack(obs_list)
+        if branch == "thm":
+            entry["thm_seq_baseline"] = np.asarray(baselines, dtype=np.float64)
+        return entry
 
     def _prepare_sequence(self, frame: pd.DataFrame) -> Dict[str, Any]:
         """One sequence DataFrame -> arrays at each branch rate plus observation masks."""
@@ -1172,62 +1467,54 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             n_seq_rows=len(frame),
         )
 
-    def _prepare_sequence_arrays(
-        self,
-        *,
-        counter_seq: Optional[np.ndarray],
-        acc_seq: np.ndarray,
-        rot_seq: np.ndarray,
-        thm_seq: Optional[np.ndarray],
-        tof_seq: Optional[np.ndarray],
-        n_seq_rows: int,
-    ) -> Dict[str, Any]:
-        """One sequence's raw arrays -> resampled arrays at each branch rate plus observation masks."""
-        rates = self.branch_rates()
-        row = positive_rate(self.row_sampling_rate)
+    def _sequence_layout(self, counter_seq, n_seq_rows: int) -> Dict[str, Any]:
         counter = counter_seq if (counter_seq is not None and np.isfinite(counter_seq).all()) else np.arange(n_seq_rows, dtype=float)
         diffs = np.diff(counter)
-        is_dense_monotonic = len(counter) == 0 or (np.all(diffs == 1) and counter[0] == counter.min())
-        if is_dense_monotonic:
-            n_rows = len(counter)
-            row_present = np.ones(n_rows, dtype=bool)
-            order = None
-            pos = None
-        else:
-            order = np.argsort(counter, kind="stable")
-            counter_sorted = counter[order].astype(np.int64)
-            keep = np.r_[np.diff(counter_sorted) != 0, True]
-            order, counter_sorted = order[keep], counter_sorted[keep]
-            pos = counter_sorted - counter_sorted.min()
-            if pos.max() > 20 * len(pos) + 1000:
-                pos = np.arange(len(pos))
-            n_rows = int(pos.max()) + 1
-            row_present = np.zeros(n_rows, dtype=bool)
-            row_present[pos] = True
+        is_dense = len(counter) == 0 or (np.all(diffs == 1) and counter[0] == counter.min())
+        if is_dense:
+            return {"is_dense": True, "n_rows": len(counter),
+                    "row_present": np.ones(len(counter), dtype=bool),
+                    "order": None, "pos": None}
+        order = np.argsort(counter, kind="stable")
+        counter_sorted = counter[order].astype(np.int64)
+        keep = np.r_[np.diff(counter_sorted) != 0, True]
+        order, counter_sorted = order[keep], counter_sorted[keep]
+        pos = counter_sorted - counter_sorted.min()
+        if pos.max() > 20 * len(pos) + 1000:
+            pos = np.arange(len(pos))
+        n_rows = int(pos.max()) + 1
+        row_present = np.zeros(n_rows, dtype=bool)
+        row_present[pos] = True
+        return {"is_dense": False, "n_rows": n_rows, "row_present": row_present,
+                "order": order, "pos": pos}
 
-        def place_dense(raw_arr: np.ndarray) -> np.ndarray:
-            if is_dense_monotonic:
-                return raw_arr.copy()
-            out = np.full((n_rows, raw_arr.shape[1]), np.nan, dtype=np.float64)
-            out[pos] = raw_arr[order]
-            return out
+    def _place_dense(self, layout, raw_arr: np.ndarray) -> np.ndarray:
+        if layout["is_dense"]:
+            return raw_arr.copy()
+        out = np.full((layout["n_rows"], raw_arr.shape[1]), np.nan, dtype=np.float64)
+        out[layout["pos"]] = raw_arr[layout["order"]]
+        return out
 
-        def to_rate(values, native, target, observed_rows):
-            """values (n_rows, C) NaN-filled -> (resampled, observed at the output rate)."""
-            src_rate = row if self.align_mode == "time" else native
-            filled, _ = fill_missing_time(values)
-            out = resample_array(filled, src_rate, target, self.resample_method)
-            idx = nearest_indices(len(filled), src_rate, target)[:len(out)]
-            if len(idx) < len(out):
-                idx = np.r_[idx, np.full(len(out) - len(idx), len(filled) - 1)]
-            return out, observed_rows[idx]
+    def _to_rate(self, values, native, target, observed_rows):
+        """values (n_rows, C) NaN-filled -> (resampled, observed at output rate)."""
+        source_rate = positive_rate(self.row_sampling_rate) if self.align_mode == "time" else native
+        filled, _ = fill_missing_time(values)
+        out = resample_array(filled, source_rate, target, self.resample_method)
+        idx = nearest_indices(len(filled), source_rate, target)[:len(out)]
+        if len(idx) < len(out):
+            idx = np.r_[idx, np.full(len(out) - len(idx), len(filled) - 1)]
+        return out, observed_rows[idx]
 
+    def _prepare_imu(self, layout, acc_seq, rot_seq) -> Dict[str, Any]:
+        rates = self.branch_rates()
+        row = positive_rate(self.row_sampling_rate)
+        n_rows = layout["n_rows"]
         fs_i = rates.get("imu", positive_rate(self.imu_target_sampling_rate or self.imu_native_sampling_rate, "imu rate"))
         names, need_linear, need_ang = self._imu_plan()
-        acc_rows = place_dense(acc_seq)
+        acc_rows = self._place_dense(layout, acc_seq)
         acc_obs_rows = np.isfinite(acc_rows)
         acc_rate_native = float(self.imu_native_sampling_rate)
-        acc, _ = to_rate(acc_rows, acc_rate_native, fs_i, np.ones(n_rows, dtype=bool))
+        acc, _ = self._to_rate(acc_rows, acc_rate_native, fs_i, np.ones(n_rows, dtype=bool))
         if self.filter_mode != "none" and len(acc):
             acc = apply_filter_1d_or_2d(acc, fs_i, method=self.filter_mode)
         if self.baseline_mode == "first_n_seconds" and len(acc):
@@ -1238,14 +1525,14 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         n_imu = len(acc)
         idx_acc = nearest_indices(n_rows, row if self.align_mode == "time" else acc_rate_native, fs_i)[:n_imu]
         obs_axes = acc_obs_rows[np.clip(idx_acc, 0, n_rows - 1)] if n_imu else np.zeros((0, 3), dtype=bool)
-        present_row = row_present[np.clip(idx_acc, 0, n_rows - 1)]
-        quats_rows = place_dense(rot_seq)
+        present_row = layout["row_present"][np.clip(idx_acc, 0, n_rows - 1)]
+        quats_rows = self._place_dense(layout, rot_seq)
         q_valid_rows = np.isfinite(quats_rows).all(axis=1) & (np.linalg.norm(np.nan_to_num(quats_rows), axis=1) > 0)
         if self.fix_quaternion_sign or self.quat_continuity_mode == "sign_aligned":
             quats_rows = fix_quaternion_continuity(quats_rows)
         rot_native = float(self.rot_native_sampling_rate)
         q_fill, _ = fill_missing_time(np.where(q_valid_rows[:, None], quats_rows, np.nan), fill_value=0.0)
-        q_res, _ = to_rate(q_fill, rot_native, fs_i, np.ones(n_rows, dtype=bool))
+        q_res, _ = self._to_rate(q_fill, rot_native, fs_i, np.ones(n_rows, dtype=bool))
         q_res_u, _ = normalize_quaternions(q_res)
         q_res = np.nan_to_num(q_res_u, nan=0.0)
         idx_rot = nearest_indices(n_rows, row if self.align_mode == "time" else rot_native, fs_i)[:n_imu]
@@ -1310,30 +1597,64 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                     for i, a in enumerate("xyz"):
                         columns[f"lin_{a}_diff{lag_k}"] = d_lin[:, i]
         imu = (np.stack([columns[n] for n in names], axis=1) if n_imu else np.zeros((0, len(names))))
+        return {"array": imu, "obs_axes": obs_axes, "q_obs": q_obs,
+                "row_present": present_row, "present": bool(acc_obs_rows.any())}
+
+    def _prepare_thm(self, layout, thm_seq, target_rate) -> Dict[str, Any]:
+        thm_rows = self._place_dense(layout, thm_seq)
+        thm_obs_rows = np.isfinite(thm_rows).all(axis=1)
+        present = bool(np.isfinite(thm_rows).any())
+        baseline = float("nan")
+        if present:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                baseline = float(np.nanmedian(thm_rows))
+        array, obs = self._thermopile(thm_rows, thm_obs_rows, target_rate, self._to_rate)
+        return {"array": array, "obs": obs, "present": present,
+                "thm_seq_baseline": baseline}
+
+    def _prepare_tof(self, layout, tof_seq, target_rate) -> Dict[str, Any]:
+        tof_rows = self._place_dense(layout, tof_seq)
+        tof_rows, _, _ = clean_tof_array(
+            tof_rows, invalid_sentinels=self._parsed_tof_sentinels(), fill_mode=self.tof_fill_mode
+        )
+        if self.tof_spike_threshold is not None and float(self.tof_spike_threshold) > 0:
+            tof_rows, _ = reject_tof_spikes(tof_rows, spike_threshold=float(self.tof_spike_threshold))
+        present = bool(np.isfinite(tof_rows).any())
+        array, obs = self._tof(tof_rows, target_rate, self._to_rate)
+        return {"array": array, "obs": obs, "present": present}
+
+    def _prepare_sequence_arrays(
+        self,
+        *,
+        counter_seq: Optional[np.ndarray],
+        acc_seq: np.ndarray,
+        rot_seq: np.ndarray,
+        thm_seq: Optional[np.ndarray],
+        tof_seq: Optional[np.ndarray],
+        n_seq_rows: int,
+    ) -> Dict[str, Any]:
+        """One sequence's raw arrays -> resampled arrays at each branch rate plus observation masks."""
+        rates = self.branch_rates()
+        layout = self._sequence_layout(counter_seq, n_seq_rows)
+        imu = self._prepare_imu(layout, acc_seq, rot_seq)
         prepared: Dict[str, Any] = {
-            "imu": imu, "obs_axes": obs_axes, "q_obs": q_obs, "row_present": present_row,
-            "present": {"imu": bool(acc_obs_rows.any()), "thm": False, "tof": False},
+            "imu": imu["array"], "obs_axes": imu["obs_axes"], "q_obs": imu["q_obs"],
+            "row_present": imu["row_present"],
+            "present": {"imu": imu["present"], "thm": False, "tof": False},
             "thm_seq_baseline": float("nan"),
         }
         if "thm" in rates and thm_seq is not None:
-            thm_rows = place_dense(thm_seq)
-            thm_obs_rows = np.isfinite(thm_rows).all(axis=1)
-            prepared["present"]["thm"] = bool(np.isfinite(thm_rows).any())
-            if prepared["present"]["thm"]:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                    prepared["thm_seq_baseline"] = float(np.nanmedian(thm_rows))
-            prepared["thm"], prepared["obs_thm"] = self._thermopile(thm_rows, thm_obs_rows, rates["thm"], to_rate)
+            thm = self._prepare_thm(layout, thm_seq, rates["thm"])
+            prepared["present"]["thm"] = thm["present"]
+            prepared["thm_seq_baseline"] = thm["thm_seq_baseline"]
+            prepared["thm"], prepared["obs_thm"] = thm["array"], thm["obs"]
         if "tof" in rates and tof_seq is not None:
-            tof_rows = place_dense(tof_seq)
-            tof_rows, _, _ = clean_tof_array(
-                tof_rows, invalid_sentinels=self._parsed_tof_sentinels(), fill_mode=self.tof_fill_mode
-            )
-            if self.tof_spike_threshold is not None and float(self.tof_spike_threshold) > 0:
-                tof_rows, _ = reject_tof_spikes(tof_rows, spike_threshold=float(self.tof_spike_threshold))
-            prepared["present"]["tof"] = bool(np.isfinite(tof_rows).any())
-            prepared["tof"], prepared["obs_tof"] = self._tof(tof_rows, rates["tof"], to_rate)
+            tof = self._prepare_tof(layout, tof_seq, rates["tof"])
+            prepared["present"]["tof"] = tof["present"]
+            prepared["tof"], prepared["obs_tof"] = tof["array"], tof["obs"]
         return prepared
+
 
     def _linear_acceleration(self, acc, quats, q_obs, fs):
         """Per-row quaternion gravity removal via SciPy Rotation, with high-pass / mean fallback for invalid rows."""
@@ -1507,10 +1828,30 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         }
         return backend.compute_features(sources, cfg)
 
-    def _signal_descriptor_features(self, chunks):
-        opts = self.signal_descriptor_options()
-        if opts is None or "imu" not in chunks["branches"]:
-            return {}, None
+    def _branch_identity(self, chunks, branch: str) -> str:
+        """Stable identity for one branch without hashing it when raw-cached."""
+        branch_keys = chunks.get("_branch_keys") or {}
+        if branch in branch_keys:
+            return str(branch_keys[branch])
+        parts: List[Any] = [
+            branch, chunks["branches"][branch], chunks["masks"][branch],
+            chunks["channel_names"].get(branch, []), chunks["rates"].get(branch),
+        ]
+        branch_index = MODALITIES.index(branch)
+        if "present" in chunks:
+            parts.append(chunks["present"][:, branch_index])
+        if branch == "imu":
+            for key in ("obs_axes", "q_obs", "row_present"):
+                if key in chunks:
+                    parts.append(chunks[key])
+        else:
+            if f"obs_{branch}" in chunks:
+                parts.append(chunks[f"obs_{branch}"])
+            if branch == "thm" and "thm_seq_baseline" in chunks:
+                parts.append(chunks["thm_seq_baseline"])
+        return _hash_parts(parts)
+
+    def _descriptor_imu_features(self, chunks, opts):
         rates = chunks["rates"]
         names = chunks["channel_names"]["imu"]
         imu, imu_mask = chunks["branches"]["imu"], chunks["masks"]["imu"]
@@ -1520,34 +1861,20 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         fs = rates["imu"]
         naming_mode = str(self.descriptor_naming)
         reports, rows, schema = [], [], None
-        power = opts.branch_names() - {"imu"}
-        motion, spectral = opts.mode_names()
         for i in range(len(imu)):
-            L = int(imu_mask[i].sum())
-            window = imu[i, :L].astype(float)
+            length = int(imu_mask[i].sum())
+            window = imu[i, :length].astype(float)
             present = chunks["present"][i, 0]
-            nan3 = np.full((L, 3), np.nan)
+            nan3 = np.full((length, 3), np.nan)
             src = {
-                "raw": window[:, acc_idx], "observed": chunks["obs_axes"][i, :L] & present,
+                "raw": window[:, acc_idx], "observed": chunks["obs_axes"][i, :length] & present,
                 "linear": window[:, lin_idx] if lin_idx else nan3,
                 "rotation": window[:, ang_idx] if ang_idx else nan3,
-                "rotation_observed": chunks["q_obs"][i, :L] & present,
-                "counter": np.arange(L, dtype=float), "dt": np.full(L, 1.0 / fs),
-                "row_present": chunks["row_present"][i, :L],
+                "rotation_observed": chunks["q_obs"][i, :length] & present,
+                "counter": np.arange(length, dtype=float), "dt": np.full(length, 1.0 / fs),
+                "row_present": chunks["row_present"][i, :length],
             }
             feats, report = summarize_imu_window(src, fs, opts, naming_mode=naming_mode)
-            if motion or spectral:
-                for j, branch in ((1, "thm"), (2, "tof")):
-                    if branch in power and branch in rates:
-                        label = f"{branch}_mean"
-                        length = int(chunks["masks"][branch][i].sum())
-                        series = chunks["branches"][branch][i, :length, names_index(chunks, branch, label)][:, None]
-                        observed = chunks[f"obs_{branch}"][i, :length] & chunks["present"][i, j]
-                        feats.update(
-                            summarize_branch_window(
-                                series.astype(float), observed, rates[branch], opts, branch, naming_mode=naming_mode
-                            )
-                        )
             keys = list(feats)
             if schema is None:
                 schema = keys
@@ -1557,18 +1884,63 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             rows.append([feats[k] for k in keys])
             reports.append(report)
         if schema is None:
-            schema = self._signal_descriptor_schema_probe(chunks)
+            schema = list(summarize_imu_window(
+                {"raw": np.zeros((32, 3)), "observed": np.zeros((32, 3), bool),
+                 "linear": np.zeros((32, 3)), "rotation": np.zeros((32, 3)),
+                 "rotation_observed": np.zeros(32, bool),
+                 "counter": np.arange(32, dtype=float), "dt": np.full(32, 1.0 / fs)},
+                fs, opts, naming_mode=naming_mode)[0])
         arr = np.asarray(rows, dtype=np.float32).reshape(len(rows), len(schema))
-        return {name: arr[:, j] for j, name in enumerate(schema)}, (reports if opts.quality is not None else None)
+        columns = {name: arr[:, j] for j, name in enumerate(schema)}
+        return columns, (reports if opts.quality is not None else None)
+
+    def _descriptor_branch_features(self, chunks, opts, branch: str):
+        branch_index = MODALITIES.index(branch)
+        rates = chunks["rates"]
+        naming_mode = str(self.descriptor_naming)
+        rows, schema = [], None
+        for i in range(len(chunks["branches"][branch])):
+            length = int(chunks["masks"][branch][i].sum())
+            series = chunks["branches"][branch][
+                i, :length, names_index(chunks, branch, f"{branch}_mean")][:, None]
+            observed = chunks[f"obs_{branch}"][i, :length] & chunks["present"][i, branch_index]
+            feats = summarize_branch_window(
+                series.astype(float), observed, rates[branch], opts, branch,
+                naming_mode=naming_mode)
+            keys = list(feats)
+            if schema is None:
+                schema = keys
+            elif schema != keys:
+                raise AssertionError("Signal descriptor summary schema changed between windows")
+            rows.append([feats[k] for k in keys])
+        if schema is None:
+            schema = list(summarize_branch_window(
+                np.zeros((32, 1)), np.zeros(32, bool), rates[branch], opts, branch,
+                naming_mode=naming_mode))
+        arr = np.asarray(rows, dtype=np.float32).reshape(len(rows), len(schema))
+        return {name: arr[:, j] for j, name in enumerate(schema)}
+
+    def _signal_descriptor_features(self, chunks):
+        opts = self.signal_descriptor_options()
+        if opts is None or "imu" not in chunks["branches"]:
+            return {}, None
+        columns, reports = self._descriptor_imu_features(chunks, opts)
+        motion, spectral = opts.mode_names()
+        if motion or spectral:
+            for branch in ("thm", "tof"):
+                if branch in (opts.branch_names() - {"imu"}) and branch in chunks["rates"]:
+                    columns.update(self._descriptor_branch_features(chunks, opts, branch))
+        return columns, reports
 
     def _signal_descriptor_schema_probe(self, chunks):
         opts = self.signal_descriptor_options()
         fs = chunks["rates"]["imu"]
-        L = 32
+        length = 32
         naming_mode = str(self.descriptor_naming)
-        src = {"raw": np.zeros((L, 3)), "observed": np.zeros((L, 3), bool), "linear": np.zeros((L, 3)),
-               "rotation": np.zeros((L, 3)), "rotation_observed": np.zeros(L, bool),
-               "counter": np.arange(L, dtype=float), "dt": np.full(L, 1 / fs)}
+        src = {"raw": np.zeros((length, 3)), "observed": np.zeros((length, 3), bool),
+               "linear": np.zeros((length, 3)), "rotation": np.zeros((length, 3)),
+               "rotation_observed": np.zeros(length, bool),
+               "counter": np.arange(length, dtype=float), "dt": np.full(length, 1 / fs)}
         feats, _ = summarize_imu_window(src, fs, opts, naming_mode=naming_mode)
         motion, spectral = opts.mode_names()
         if motion or spectral:
@@ -1576,7 +1948,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 if branch in chunks["rates"]:
                     feats.update(
                         summarize_branch_window(
-                            np.zeros((L, 1)), np.zeros(L, bool),
+                            np.zeros((length, 1)), np.zeros(length, bool),
                             chunks["rates"][branch], opts, branch, naming_mode=naming_mode,
                         )
                     )
@@ -1594,22 +1966,118 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             "extra_feature_families": self.extra_feature_families,
         }
 
-    def featurize(self, chunks: Dict[str, Any]) -> Dict[str, Any]:
-        """Cached wrapper (point 3): static backends tsfel/tsfresh/catch22 etc.
-        Key includes chunk content, all extractor settings and the expected
-        static column set (top-k narrowing), so hits are exact."""
-        expected = tuple(getattr(self, "static_names_", None) or ())
-        key = "feat:" + hashlib.sha256(
-            (CACHE_VERSION + _chunks_fingerprint(chunks) + _stable_repr(self.get_params(deep=True)) + repr(expected)).encode()
-        ).hexdigest()
-        hit = _cache_get(key, "feat")
+    def _cached_columns(self, kind: str, key_parts: Sequence[Any], compute) -> Dict[str, np.ndarray]:
+        """Cache one static-feature piece; ``compute`` is a bound method."""
+        key = _hash_parts([CACHE_VERSION, kind] + list(key_parts))
+        hit = _cache_get(key, kind)
         if hit is not None:
-            if "feature_manifest" in hit:
-                self.feature_manifest_ = hit["feature_manifest"]
-            return hit
-        out = self._featurize_impl(chunks)
-        _cache_put(key, out)
-        return out
+            return dict(hit["columns"])
+        columns = compute()
+        stored = _cache_put(key, {"columns": dict(columns)})
+        return dict(stored["columns"])
+
+    def _external_source_columns(self, chunks, source_name: str, source) -> Dict[str, np.ndarray]:
+        branch = MODALITIES[int(source["branch"])]
+        branch_keys = chunks.get("_branch_keys") or {}
+        if branch in branch_keys:
+            identity: Any = branch_keys[branch]
+        else:
+            identity = _hash_parts([source["x"], source["obs"], source["mask"]])
+        return self._cached_columns(
+            f"external_{source_name}",
+            [self.static_backend, source_name, identity, source["fs"],
+             self.tsfel_domains, self.tsfel_features, self.tsfresh_profile,
+             self.tsfresh_fft_bands, float(self.min_observed_fraction)],
+            lambda: self._external_static_features({source_name: source}),
+        )
+
+    def _descriptor_columns_cached(self, chunks):
+        opts = self.signal_descriptor_options()
+        if opts is None or "imu" not in chunks["branches"]:
+            return {}, None
+        opts_params = opts.get_params(deep=True)
+        imu_key_parts: List[Any] = [
+            self._branch_identity(chunks, "imu"), opts_params, self.descriptor_naming]
+        if opts.quality is not None:
+            imu_key_parts.append(_array_fingerprint(
+                np.asarray(chunks["sequence_ids"]).astype(str)))
+        imu_entry_key = _hash_parts([CACHE_VERSION, "descriptor_imu"] + imu_key_parts)
+        hit = _cache_get(imu_entry_key, "descriptor_imu")
+        if hit is not None:
+            columns = dict(hit["columns"])
+            reports = hit.get("reports")
+        else:
+            computed_columns, reports = self._descriptor_imu_features(chunks, opts)
+            stored = _cache_put(
+                imu_entry_key, {"columns": computed_columns, "reports": reports})
+            columns = dict(stored["columns"])
+            reports = stored.get("reports")
+        motion, spectral = opts.mode_names()
+        if motion or spectral:
+            for branch in ("thm", "tof"):
+                if branch in (opts.branch_names() - {"imu"}) and branch in chunks["rates"]:
+                    columns.update(self._cached_columns(
+                        f"descriptor_{branch}",
+                        [self._branch_identity(chunks, branch), opts_params,
+                         self.descriptor_naming],
+                        lambda branch=branch: self._descriptor_branch_features(
+                            chunks, opts, branch),
+                    ))
+        return columns, reports
+
+    def _family_columns_cached(self, chunks, manifest) -> Dict[str, np.ndarray]:
+        family_inputs = {
+            "orientation_posture": ("imu",),
+            "vibration_multiaxial": ("imu",),
+            "tof_spatial": ("tof",),
+            "tof_temporal": ("tof",),
+            "thermal_dynamics": ("thm",),
+            "cross_modal": ("imu", "thm", "tof"),
+            "events_complexity": ("imu", "thm", "tof"),
+        }
+        config = self._family_config()
+        available_inputs = set(chunks.get("branches", {}).keys()) | set(chunks.keys())
+        rates = chunks.get("rates", {})
+        columns: Dict[str, np.ndarray] = {}
+        for spec in FEATURE_REGISTRY.enabled_specs(config, available_inputs):
+            inputs = family_inputs.get(spec.name)
+            if inputs is None:
+                inputs = tuple(name for name in MODALITIES if name in chunks["branches"])
+                config_key_parts: List[Any] = [config]
+            else:
+                inputs = tuple(name for name in inputs if name in chunks["branches"])
+                config_key_parts = [{spec.config_key: config.get(spec.config_key)}]
+            identities = [self._branch_identity(chunks, name) for name in inputs]
+            produced = self._cached_columns(
+                f"family_{spec.name}",
+                identities + config_key_parts,
+                lambda spec=spec: {
+                    name: np.asarray(array, dtype=np.float64)
+                    for name, array in spec.function(chunks, config).items()},
+            )
+            if not produced:
+                continue
+            family_fs = rates.get(spec.required_inputs[0], rates.get("imu")) if spec.required_inputs else rates.get("imu")
+            for feat_name, array in produced.items():
+                columns[feat_name] = array
+                manifest.add(
+                    FeatureManifestEntry(
+                        feature_name=feat_name,
+                        canonical_name=feat_name,
+                        family=spec.name,
+                        library=spec.library_used,
+                        fs=float(family_fs) if family_fs is not None else None,
+                        units=spec.units,
+                        scope=spec.scope,
+                        version=spec.version,
+                        config={spec.config_key: config.get(spec.config_key, spec.default_enabled)},
+                    )
+                )
+        return columns
+
+    def featurize(self, chunks: Dict[str, Any]) -> Dict[str, Any]:
+        """Static features cached per sensor source / descriptor branch / family."""
+        return self._featurize_impl(chunks)
 
     def _featurize_impl(self, chunks: Dict[str, Any]) -> Dict[str, Any]:
         """Attach static features (OSS backends + signal descriptors + registered families + presence flags)."""
@@ -1621,7 +2089,6 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             extractor_class=type(self).__name__,
             rates=dict(rates),
         )
-        # Record temporal branch channels in manifest
         for b_name, ch_list in chunks["channel_names"].items():
             b_fs = float(rates.get(b_name, next(iter(rates.values()))))
             for ch in ch_list:
@@ -1639,12 +2106,11 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 )
 
         columns: Dict[str, np.ndarray] = {}
-        # 1. Real external open-source static backend
         backend = self.static_backend
         if backend not in {None, "none"} and n:
             sources = self._sources(chunks)
-            if sources:
-                ext_cols = self._external_static_features(sources)
+            for source_name, source in sources.items():
+                ext_cols = self._external_source_columns(chunks, source_name, source)
                 columns.update(ext_cols)
                 for feat_name in ext_cols:
                     manifest.add(
@@ -1661,8 +2127,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                     )
         generic = list(columns)
 
-        # 2. Modular scientific signal descriptors
-        descriptor_cols, reports = self._signal_descriptor_features(chunks)
+        descriptor_cols, reports = self._descriptor_columns_cached(chunks)
         columns.update(descriptor_cols)
         for feat_name in descriptor_cols:
             canon = LEGACY_TO_CANONICAL.get(feat_name, feat_name)
@@ -1681,19 +2146,21 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 )
             )
 
-        # 3. Dynamically execute all enabled registered domain & extension feature families
-        family_cols = FEATURE_REGISTRY.compute_enabled(chunks, self._family_config(), manifest=manifest)
+        family_cols = self._family_columns_cached(chunks, manifest)
         columns.update(family_cols)
 
-        # 4. Optional multi-scale sub-window summaries (tsflex-backed)
         ms_scales = self._parsed_window_seconds_list()
         if ms_scales and n and "imu" in chunks["branches"]:
-            ms_cols = compute_multiscale_window_summaries(
-                chunks["branches"]["imu"],
-                chunks["masks"]["imu"],
-                chunks["channel_names"]["imu"],
-                float(rates["imu"]),
-                window_seconds_list=ms_scales,
+            ms_cols = self._cached_columns(
+                "multiscale",
+                [self._branch_identity(chunks, "imu"), ms_scales],
+                lambda: compute_multiscale_window_summaries(
+                    chunks["branches"]["imu"],
+                    chunks["masks"]["imu"],
+                    chunks["channel_names"]["imu"],
+                    float(rates["imu"]),
+                    window_seconds_list=ms_scales,
+                ),
             )
             columns.update(ms_cols)
             for feat_name in ms_cols:
@@ -1710,20 +2177,31 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                     )
                 )
 
-        # 5. Optional per-sequence aggregation over window features (strictly intra-sequence)
         if self.sequence_aggregation_features and n:
             src_names = list(columns.keys())
             src_mat = (
                 np.column_stack([np.asarray(columns[k], dtype=np.float64) for k in src_names])
                 if src_names else np.zeros((n, 0), dtype=np.float64)
             )
-            agg_mat, agg_names = aggregate_window_features_by_sequence(
-                src_mat,
-                src_names,
-                chunks["sequence_ids"],
-                window_starts_s=chunks.get("window_starts_s"),
-                seq_durations_s=chunks.get("sequence_durations_s"),
-            )
+            agg_entry_key = _hash_parts([
+                CACHE_VERSION, "sequence_aggregation", src_names, src_mat,
+                np.asarray(chunks["sequence_ids"]).astype(str),
+                chunks.get("window_starts_s"), chunks.get("sequence_durations_s"),
+            ])
+            agg_hit = _cache_get(agg_entry_key, "sequence_aggregation")
+            if agg_hit is not None:
+                agg_mat, agg_names = agg_hit["matrix"], list(agg_hit["names"])
+            else:
+                agg_mat, agg_names = aggregate_window_features_by_sequence(
+                    src_mat,
+                    src_names,
+                    chunks["sequence_ids"],
+                    window_starts_s=chunks.get("window_starts_s"),
+                    seq_durations_s=chunks.get("sequence_durations_s"),
+                )
+                stored = _cache_put(
+                    agg_entry_key, {"matrix": agg_mat, "names": list(agg_names)})
+                agg_mat, agg_names = stored["matrix"], list(stored["names"])
             for j, fn in enumerate(agg_names):
                 columns[fn] = agg_mat[:, j]
                 manifest.add(
@@ -1739,7 +2217,6 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                     )
                 )
 
-        # 6. Modality presence flags (when modalities!='all', emit only active modalities so IMU-only has zero THM/ToF cols)
         emit_mods = MODALITIES if self.modalities == "all" else tuple(m for m in MODALITIES if m in self.active_modalities())
         for j, name in enumerate(MODALITIES):
             if name in emit_mods:
@@ -1774,10 +2251,12 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             generic_feature_names=generic,
             domain_feature_names=list(family_cols),
             feature_manifest=manifest,
+            _static_key=_hash_parts([CACHE_VERSION, "static", names, matrix]),
         )
         if reports is not None:
             out["descriptor_quality"] = reports
         return out
+
 
     # -- scaling -----------------------------------------------------------------
     def _fit_center_scale(self, arr_2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -1796,6 +2275,15 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         center = np.nan_to_num(sc.mean_, nan=0.0)
         scale = np.where(np.isfinite(sc.scale_) & (sc.scale_ > 1e-6), sc.scale_, 1.0)
         return center.astype(np.float32), scale.astype(np.float32)
+
+    def _cached_center_scale(self, kind, key_parts, compute):
+        key = _hash_parts([CACHE_VERSION, kind] + list(key_parts))
+        hit = _cache_get(key, kind)
+        if hit is not None:
+            return hit["center"].copy(), hit["scale"].copy()
+        center, scale = compute()
+        stored = _cache_put(key, {"center": center, "scale": scale})
+        return stored["center"].copy(), stored["scale"].copy()
 
     def fit_scalers(self, chunks: Dict[str, Any]):
         """Per-channel center/scale over present, real (unpadded) samples; static column scaling."""
@@ -1816,10 +2304,18 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 obs_mask = mask & obs_map[name]
                 if obs_mask.any():
                     mask = obs_mask
-            flat = arr[mask]
-            self.scalers_[name] = self._fit_center_scale(flat)
+            self.scalers_[name] = self._cached_center_scale(
+                f"scaler_{name}",
+                [self._branch_identity(chunks, name), self.scaling_mode,
+                 bool(self.scale_observed_only)],
+                lambda arr=arr, mask=mask: self._fit_center_scale(arr[mask]),
+            )
         static = chunks["static"]
-        self.static_scaler_ = self._fit_center_scale(static)
+        static_identity = chunks.get("_static_key") or _hash_parts(
+            [list(chunks["static_names"]), static])
+        self.static_scaler_ = self._cached_center_scale(
+            "scaler_static", [static_identity, self.scaling_mode],
+            lambda: self._fit_center_scale(static))
         self.static_names_ = list(chunks["static_names"])
         self.descriptor_feature_names_ = list(chunks["descriptor_feature_names"])
         if "feature_manifest" in chunks:
@@ -2101,6 +2597,9 @@ class TSAugmentor(BaseAugmentor):
         """Return a copy of raw (unscaled) chunks with augmented branch tensors."""
         self.validate()
         out = dict(chunks)
+        out.pop("_branch_keys", None)
+        out.pop("_layout_key", None)
+        out.pop("_static_key", None)
         n = len(chunks["sequence_ids"])
         gate = rng.random(n) < float(self.prob)
         branches = {}

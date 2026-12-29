@@ -1258,6 +1258,26 @@ class FeatureRegistry:
                 return True
         return bool(spec.default_enabled)
 
+    def enabled_specs(
+        self,
+        config: Mapping[str, Any],
+        available_inputs: Sequence[str],
+        scopes: Optional[Sequence[str]] = None,
+    ) -> List[FeatureFamilySpec]:
+        """Enabled family specs in registration order for ``available_inputs``."""
+        allowed_scopes = set(scopes) if scopes is not None else None
+        available = set(available_inputs)
+        specs = []
+        for spec in self._families.values():
+            if allowed_scopes is not None and spec.scope not in allowed_scopes:
+                continue
+            if not self.is_enabled(spec, config):
+                continue
+            if spec.required_inputs and not set(spec.required_inputs).issubset(available):
+                continue
+            specs.append(spec)
+        return specs
+
     def compute_enabled(
         self,
         context: Mapping[str, Any],
@@ -1268,17 +1288,10 @@ class FeatureRegistry:
     ) -> Dict[str, np.ndarray]:
         """Execute every enabled registered family and record entries in ``manifest``."""
         columns: Dict[str, np.ndarray] = {}
-        allowed_scopes = set(scopes) if scopes is not None else None
         available_inputs = set(context.get("branches", {}).keys()) | set(context.keys())
         rates = context.get("rates", {})
 
-        for spec in self._families.values():
-            if allowed_scopes is not None and spec.scope not in allowed_scopes:
-                continue
-            if not self.is_enabled(spec, config):
-                continue
-            if spec.required_inputs and not set(spec.required_inputs).issubset(available_inputs):
-                continue
+        for spec in self.enabled_specs(config, available_inputs, scopes=scopes):
             produced = spec.function(context, config)
             if not produced:
                 continue

@@ -60,7 +60,7 @@ def test_cached_arrays_isolated_from_caller_mutation():
     utils._cache_put("iso", original)
     original["branches"]["imu"][:] = 99.0
     fetched = utils._cache_get("iso", "raw")
-    fetched["branches"]["imu"][:] = 55.0
+    assert fetched["branches"]["imu"].flags.writeable is False
     refetched = utils._cache_get("iso", "raw")
     assert float(refetched["branches"]["imu"][0, 0]) == 1.0
     utils._clear_speed_cache()

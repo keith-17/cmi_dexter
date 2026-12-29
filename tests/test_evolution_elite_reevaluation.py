@@ -86,6 +86,8 @@ def test_notebook_evolution_config():
         assert "'estimator__early_stopping_patience': ECat([1])" in source
         assert "'estimator__epochs': ECat([50])" in source
         assert "'estimator__lr_scheduler_type': ECat(['cosine'])" in source
-        assert "'estimator__learning_rate': EFloat(1e-6, 1e-3" in source
+        expected_lr = ("EFloat(5e-6, 2.5e-4" if "evolution_chain" in relative
+                       else "EFloat(1e-6, 1e-3")
+        assert f"'estimator__learning_rate': {expected_lr}" in source
         # Bayes patience unchanged.
         assert "'estimator__early_stopping_patience': Categorical([5])" in source

@@ -48,7 +48,7 @@ c1 = ext1.raw_chunks(df); f1 = ext1.featurize(c1)
 stats1 = dict(utils.SPEED_CACHE_STATS)
 c2 = ext2.raw_chunks(df); f2 = ext2.featurize(c2)
 print('cache stats', stats1, '->', utils.SPEED_CACHE_STATS)
-assert utils.SPEED_CACHE_STATS['raw_hit'] >= 1 and utils.SPEED_CACHE_STATS['feat_hit'] >= 1
+assert utils.SPEED_CACHE_STATS['branch_imu_hit'] >= 1 and utils.SPEED_CACHE_STATS['descriptor_imu_hit'] >= 1
 assert np.allclose(f1['static'], f2['static'])
 # mutation does not poison cache
 f2['static'][:] = 999
