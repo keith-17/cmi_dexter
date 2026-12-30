@@ -4921,6 +4921,89 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         return est
 
 
+def routed_sensor_ensemble_proba(all_sensor_proba, imu_only_proba, sensor_present, all_sensor_weight):
+    """Geometric logit blend; sequences without thm/tof use IMU-only probabilities."""
+    all_sensor_proba = np.asarray(all_sensor_proba, dtype=np.float64)
+    imu_only_proba = np.asarray(imu_only_proba, dtype=np.float64)
+    sensor_present = np.asarray(sensor_present, dtype=bool).reshape(-1)
+    if all_sensor_proba.shape != imu_only_proba.shape:
+        raise ValueError("all-sensor and IMU-only probability shapes differ")
+    if len(sensor_present) != len(all_sensor_proba):
+        raise ValueError("sensor_present length differs from probabilities")
+    weight = float(np.clip(all_sensor_weight, 0.0, 1.0))
+    blended_logits = (
+        weight * np.log(np.clip(all_sensor_proba, 1e-12, 1.0))
+        + (1.0 - weight) * np.log(np.clip(imu_only_proba, 1e-12, 1.0))
+    )
+    blended_logits = blended_logits - blended_logits.max(axis=1, keepdims=True)
+    blended = np.exp(blended_logits)
+    blended = blended / blended.sum(axis=1, keepdims=True)
+    routed = np.where(sensor_present[:, None], blended, imu_only_proba)
+    routed = routed / routed.sum(axis=1, keepdims=True)
+    return routed.astype(np.float32)
+
+
+class RoutedSensorEnsemblePredictor:
+    """CMI gateway callable routing IMU-only sequences to the IMU twin."""
+
+    def __init__(self, all_sensor_classifier, imu_only_classifier, all_sensor_weight):
+        self.all_sensor_classifier = all_sensor_classifier
+        self.imu_only_classifier = imu_only_classifier
+        self.all_sensor_weight = float(all_sensor_weight)
+        self.classes_ = np.asarray(all_sensor_classifier.classes_, dtype=object)
+        imu_classes = np.asarray(imu_only_classifier.classes_, dtype=object)
+        if list(self.classes_) != list(imu_classes):
+            raise ValueError("all-sensor and IMU-only classes do not align")
+        self.predicted_count = 0
+
+    def __call__(self, sequence_df, demo_df=None):
+        sequence_frame = sequence_df.to_pandas() if hasattr(sequence_df, "to_pandas") else sequence_df.copy()
+        sequence_frame = sequence_frame.copy()
+        if demo_df is not None:
+            demo_frame = demo_df.to_pandas() if hasattr(demo_df, "to_pandas") else demo_df.copy()
+            if "subject" in sequence_frame.columns and "subject" in demo_frame.columns:
+                sequence_frame = sequence_frame.merge(
+                    demo_frame, on="subject", how="left", suffixes=("", "_demo")
+                )
+        if "sequence_id" not in sequence_frame.columns:
+            sequence_frame["sequence_id"] = "test_seq"
+        if "sequence_counter" not in sequence_frame.columns:
+            sequence_frame["sequence_counter"] = range(len(sequence_frame))
+        default_columns = [
+            ("subject", "test_subject"), ("gesture", "non_bfrb"),
+            ("orientation", "Unknown"), ("sequence_type", "Non-Target"),
+            ("is_target", 0), ("bfrb", "non_bfrb"),
+            ("gesture_position", "Unknown"), ("gesture_action", "non_bfrb"),
+        ]
+        for column_name, default_value in default_columns:
+            if column_name not in sequence_frame.columns:
+                sequence_frame[column_name] = default_value
+        sensor_columns = [
+            column_name for column_name in sequence_frame.columns
+            if column_name.startswith(("thm_", "tof_"))
+        ]
+        sensor_present = bool(
+            sensor_columns and sequence_frame[sensor_columns].notna().to_numpy().any()
+        )
+        try:
+            imu_only_proba = self.imu_only_classifier.predict_proba(sequence_frame)
+            if sensor_present:
+                all_sensor_proba = self.all_sensor_classifier.predict_proba(sequence_frame)
+                routed_proba = routed_sensor_ensemble_proba(
+                    all_sensor_proba, imu_only_proba, [True], self.all_sensor_weight
+                )
+            else:
+                routed_proba = imu_only_proba
+            prediction = str(self.classes_[int(np.argmax(routed_proba[0]))])
+        except Exception as exception:
+            print("predict fallback:", repr(exception), flush=True)
+            prediction = "non_bfrb"
+        self.predicted_count += 1
+        if self.predicted_count % 200 == 0:
+            print("predicted", self.predicted_count, flush=True)
+        return "Text on phone" if prediction == "non_bfrb" else prediction
+
+
 def _concat_chunk_dicts(dicts: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     if len(dicts) == 1:
         return dict(dicts[0])
