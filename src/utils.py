@@ -6204,6 +6204,7 @@ def _finalize_search_results(
     all_fold_times: Optional[List[List[float]]] = None,
     all_fold_budget_stopped: Optional[List[List[bool]]] = None,
     all_candidate_details: Optional[List[List[Dict[str, Any]]]] = None,
+    all_candidate_metadata: Optional[List[Dict[str, Any]]] = None,
 ):
     """Populate ``cv_results_``, select the best candidate index/score/params, and refit if requested."""
     mean_scores = np.array([float(np.mean(s)) for s in all_fold_scores], dtype=float)
@@ -6233,6 +6234,22 @@ def _finalize_search_results(
     if all_candidate_details is None:
         all_candidate_details = [[_model_timing_details(None) for _ in scores] for scores in all_fold_scores]
     search.cv_results_["candidate_details"] = all_candidate_details
+    if all_candidate_metadata is None:
+        all_candidate_metadata = [
+            {"generation": None, "position": index + 1, "cached": False}
+            for index in range(len(all_params))
+        ]
+    search.cv_results_["candidate_metadata"] = all_candidate_metadata
+    search.cv_results_["candidate_generation"] = [
+        metadata.get("generation") for metadata in all_candidate_metadata
+    ]
+    search.cv_results_["candidate_position"] = [
+        metadata.get("position", index + 1)
+        for index, metadata in enumerate(all_candidate_metadata)
+    ]
+    search.cv_results_["candidate_cached"] = [
+        bool(metadata.get("cached", False)) for metadata in all_candidate_metadata
+    ]
     for result_key, detail_key in (("candidate_extraction_times","extraction_seconds"),("candidate_fit_times","fit_seconds"),("candidate_total_times","total_seconds"),("candidate_extraction_stopped","extraction_timed_out"),("candidate_fit_stopped","fit_stopped")):
         search.cv_results_[result_key] = [[detail.get(detail_key) for detail in details] for details in all_candidate_details]
     for split_i in range(n_splits):
@@ -6484,6 +6501,7 @@ def _save_evolution_checkpoint(
     all_fold_times: Sequence[Sequence[float]],
     random_state: int,
     all_candidate_details: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
+    candidate_cached: Optional[Sequence[bool]] = None,
 ) -> None:
     """Atomically checkpoint evolution progress after every candidate.
 
@@ -6498,6 +6516,7 @@ def _save_evolution_checkpoint(
         _write_bayes_checkpoint(path, {
             "generations": [int(v) for v in generations_recorded],
             "candidate_indices": [int(v) for v in candidate_indices],
+            "candidate_cached": [bool(v) for v in (candidate_cached or [])],
             "params": list(all_params),
             "fold_scores": [list(v) for v in all_fold_scores],
             "scores": scores,
@@ -6669,6 +6688,8 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         all_candidate_details: List[List[Dict[str, Any]]] = []
         generations_recorded: List[int] = []
         candidate_indices_recorded: List[int] = []
+        candidate_cached_recorded: List[bool] = []
+        all_candidate_metadata: List[Dict[str, Any]] = []
         # Checkpoint after every candidate, like Bayes: a kernel death
         # then loses at most the candidate that was running.
         checkpoint_path = self.checkpoint_path or os.environ.get("CMI_EVOLUTION_CHECKPOINT")
@@ -6803,6 +6824,10 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             all_times.append(elapsed)
             generations_recorded.append(int(gen_idx))
             candidate_indices_recorded.append(int(index + 1))
+            candidate_cached_recorded.append(bool(cached_hit))
+            all_candidate_metadata.append(
+                {"generation": int(gen_idx), "position": int(index + 1), "cached": bool(cached_hit)}
+            )
             # Cached elites were not re-evaluated this generation;
             # NaN keeps the fold-time graph counting each real fold once.
             if cached_hit:
@@ -6817,6 +6842,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 checkpoint_path, generations_recorded, candidate_indices_recorded,
                 all_params, all_fold_scores, all_times, all_fold_times,
                 int(self.random_state or 42), all_candidate_details,
+                candidate_cached=candidate_cached_recorded,
             )
             if self.verbose and int(self.verbose) > 0:
                 tag = " (cached)" if cached_hit else ""
@@ -6938,6 +6964,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 all_fold_times=all_fold_times,
                 all_fold_budget_stopped=all_fold_budget_stopped,
                 all_candidate_details=all_candidate_details,
+                all_candidate_metadata=all_candidate_metadata,
             )
         finally:
             self.refit = original_refit
