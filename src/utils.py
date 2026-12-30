@@ -4955,6 +4955,7 @@ class RoutedSensorEnsemblePredictor:
         if list(self.classes_) != list(imu_classes):
             raise ValueError("all-sensor and IMU-only classes do not align")
         self.predicted_count = 0
+        self.__name__ = "predict"
 
     def __call__(self, sequence_df, demo_df=None):
         sequence_frame = sequence_df.to_pandas() if hasattr(sequence_df, "to_pandas") else sequence_df.copy()
