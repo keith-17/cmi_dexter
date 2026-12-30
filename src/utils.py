@@ -3753,6 +3753,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         warmup_epochs: int = 0,
         gradient_clip_norm: Optional[float] = 1.0,
         early_stopping_patience: int = 10,
+        min_epochs: int = 0,
         restore_best_weights: bool = True,
         # --- validation & evaluation ---
         validation_split: float = 0.15,
@@ -3854,6 +3855,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.warmup_epochs = warmup_epochs
         self.gradient_clip_norm = gradient_clip_norm
         self.early_stopping_patience = early_stopping_patience
+        self.min_epochs = min_epochs
         self.restore_best_weights = restore_best_weights
         self.validation_split = validation_split
         self.validation_group_column = validation_group_column
@@ -3956,6 +3958,8 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             raise InvalidParams("max_extraction_seconds must be None or > 0")
         if self.class_weight_mode not in {None, "none", "balanced"}:
             raise InvalidParams("class_weight_mode must be None, 'none', or 'balanced'")
+        if int(getattr(self, "min_epochs", 0) or 0) < 0:
+            raise InvalidParams("min_epochs must be >= 0")
         if int(self.epochs) < 1 or int(self.batch_size) < 1:
             raise InvalidParams("epochs and batch_size must be >= 1")
         if self.static_top_k is not None and int(self.static_top_k) < 1:
@@ -4365,7 +4369,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
 
         for epoch in range(1, total_epochs + 1):
             budget_elapsed = time.monotonic() - budget_started_at
-            if epoch > 1 and budget is not None and (
+            if epoch > max(1, int(getattr(self, "min_epochs", 0) or 0)) and budget is not None and (
                     budget_elapsed > budget
                     or budget_elapsed + 1.1 * getattr(self, "_last_epoch_seconds_", 0.0) > budget):
                 # End-of-epoch estimate + 10% safety margin: stop before
@@ -4510,7 +4514,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 if self.restore_best_weights:
                     best_state = {k: v.detach().cpu().clone() for k, v in self.model_.state_dict().items()}
                 patience_left = int(self.early_stopping_patience)
-            elif int(self.early_stopping_patience) > 0:
+            elif int(self.early_stopping_patience) > 0 and epoch >= int(getattr(self, "min_epochs", 0) or 0):
                 patience_left -= 1
                 if patience_left <= 0:
                     break

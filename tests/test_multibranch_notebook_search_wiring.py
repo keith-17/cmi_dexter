@@ -152,6 +152,9 @@ class NotebookConditionalSearchWiringTests(unittest.TestCase):
                 # Bayes keeps 1e-6 to 6e-5.
                 'estimator__learning_rate': "EFloat(1e-06, 0.001, prior='log-uniform')",
                 'estimator__max_candidate_seconds': 'ECat([evolution_max_candidate_seconds])',
+                # Keith 30 Dec: evolution minimum 20 epochs, fit cap 400s;
+                # Bayes keeps min_epochs 0.
+                'estimator__min_epochs': 'ECat([evolution_min_epochs])',
                 'estimator__max_extraction_seconds': 'ECat([evolution_max_extraction_seconds])',
             }
             if key in intentional_evo_splits:

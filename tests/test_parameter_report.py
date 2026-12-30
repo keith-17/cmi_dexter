@@ -56,3 +56,46 @@ def test_pdf_written(tmp_path):
     write_checkpoint(checkpoint_path)
     write_parameter_report_pdf(checkpoint_path, output_path)
     assert output_path.read_bytes()[:4] == b"%PDF"
+
+
+def test_evolution_checkpoint_censored_separate_and_md_written(tmp_path):
+    from src.parameter_report_utils import write_parameter_report
+
+    checkpoint = {
+        "params": [
+            {"estimator__arch": "Conv1d", "estimator__use_ema": True},
+            {"estimator__arch": "Conv1d", "estimator__use_ema": False},
+            {"estimator__arch": "modernbert_seq", "estimator__use_ema": True},
+            {"estimator__arch": "modernbert_seq", "estimator__use_ema": False},
+        ],
+        "scores": [0.76, 0.60, -1.0, 0.72],
+        "candidate_extraction_stopped": [[False], [False], [True], [False]],
+    }
+    checkpoint_path = tmp_path / "evolution_checkpoint.json"
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    rows = build_parameter_rows(checkpoint_path, bad_threshold=0.71)
+    arch_row = rows.loc[rows["parameter"] == "estimator__arch"].to_dict("records")[0]
+    assert arch_row["bad_total"] == 1
+    assert arch_row["good_total"] == 2
+    assert arch_row["censored_total"] == 1
+    assert arch_row["best_candidate"] == "Conv1d"
+    result = write_parameter_report(checkpoint_path, tmp_path, search_mode="evo")
+    assert result["pdf"].read_bytes()[:4] == b"%PDF"
+    md_text = result["md"].read_text()
+    assert "Censored (-1" in md_text
+    assert "Parameter pools" in md_text
+
+
+def test_bayes_censored_penalty_not_counted_as_good(tmp_path):
+    checkpoint = {
+        "keys": ["estimator__arch"],
+        "params": [{"estimator__arch": "Conv1d"}, {"estimator__arch": "modernbert_seq"}],
+        "y_obs": [-0.75, 1.0],
+    }
+    checkpoint_path = tmp_path / "bayes_checkpoint.json"
+    checkpoint_path.write_text(json.dumps(checkpoint))
+    rows = build_parameter_rows(checkpoint_path, bad_threshold=0.71)
+    arch_row = rows.to_dict("records")[0]
+    assert arch_row["good_total"] == 1
+    assert arch_row["bad_total"] == 0
+    assert arch_row["censored_total"] == 1
