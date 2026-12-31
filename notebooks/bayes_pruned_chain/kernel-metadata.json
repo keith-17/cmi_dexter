@@ -1,0 +1,21 @@
+{
+    "id": "keithmarange/multibranch-bayes-pruned",
+    "title": "multibranch bayes pruned",
+    "code_file": "multibranch-bayes-pruned.ipynb",
+    "language": "python",
+    "kernel_type": "notebook",
+    "is_private": true,
+    "enable_gpu": true,
+    "enable_tpu": false,
+    "enable_internet": false,
+    "dataset_sources": [
+        "keithmarange/geminiargonmultibranch"
+    ],
+    "kernel_sources": [
+        "packagemanager/pm-155418757-at-12-29-2026-21-44-37"
+    ],
+    "competition_sources": [
+        "cmi-detect-behavior-with-sensor-data"
+    ],
+    "machine_shape": "NvidiaTeslaT4"
+}
