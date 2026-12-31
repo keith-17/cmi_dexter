@@ -1,0 +1,23 @@
+{
+    "id": "keithmarange/multibranch-candidate29-score-increase",
+    "title": "multibranch candidate29 score increase",
+    "code_file": "multibranch-candidate29-score-increase.ipynb",
+    "language": "python",
+    "kernel_type": "notebook",
+    "is_private": true,
+    "enable_gpu": true,
+    "enable_tpu": false,
+    "enable_internet": false,
+    "dataset_sources": [
+        "keithmarange/geminiargonmultibranch"
+    ],
+    "kernel_sources": [
+        "keithmarange/multibranch-evolution",
+        "keithmarange/candidate9-onnx-cpu-submission",
+        "packagemanager/pm-155418757-at-12-29-2026-21-44-37"
+    ],
+    "competition_sources": [
+        "cmi-detect-behavior-with-sensor-data"
+    ],
+    "machine_shape": "NvidiaTeslaT4"
+}
