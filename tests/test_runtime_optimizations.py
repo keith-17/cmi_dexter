@@ -168,12 +168,20 @@ def test_ga_multi_fidelity_surrogate_pruning_and_resume_smoke(tmp_path):
         multi_fidelity_enabled=True, multi_fidelity_screen_folds=1,
         multi_fidelity_promote_fraction=0.5,
         multi_fidelity_exploration_fraction=0.0,
+        multi_fidelity_full_from_generation=2,
+        elite_reevaluation_folds=3, elite_reevaluation_count=3,
         surrogate_enabled=True, surrogate_start_generation=1,
         search_space_pruning_enabled=True,
         search_space_pruning_start_generation=2)
     search.fit(frame, target, groups=groups)
     fidelities = [row["fidelity"] for row in search.cv_results_["candidate_metadata"]]
+    generations = [row["generation"] for row in search.cv_results_["candidate_metadata"]]
     assert "screen_only" in fidelities and "full" in fidelities
+    assert all(fidelity == "screen_only" for fidelity, generation in zip(fidelities, generations)
+               if generation < 2)
+    assert all(fidelity == "full" for fidelity, generation in zip(fidelities, generations)
+               if generation >= 2)
+    assert len(search.elite_reevaluation_results_) == 3
     payload = utils._read_bayes_checkpoint(str(checkpoint))
     assert payload["rng_state"] and payload["cache_fingerprint"]
     resumed = utils.MultiBranchGASearchCV(

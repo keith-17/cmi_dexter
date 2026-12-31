@@ -7025,6 +7025,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         multi_fidelity_promote_fraction: float = 0.5,
         multi_fidelity_exploration_fraction: float = 0.1,
         multi_fidelity_screen_epoch_fraction: float = 0.5,
+        multi_fidelity_full_from_generation: Optional[int] = None,
         surrogate_enabled: bool = False,
         surrogate_start_generation: int = 3,
         surrogate_oversample_factor: int = 3,
@@ -7045,6 +7046,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         self.multi_fidelity_promote_fraction = multi_fidelity_promote_fraction
         self.multi_fidelity_exploration_fraction = multi_fidelity_exploration_fraction
         self.multi_fidelity_screen_epoch_fraction = multi_fidelity_screen_epoch_fraction
+        self.multi_fidelity_full_from_generation = multi_fidelity_full_from_generation
         self.surrogate_enabled = surrogate_enabled
         self.surrogate_start_generation = surrogate_start_generation
         self.surrogate_oversample_factor = surrogate_oversample_factor
@@ -7141,10 +7143,14 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         if getattr(self, "resume_from_checkpoint", False) and checkpoint_path:
             resumed = _read_bayes_checkpoint(str(checkpoint_path))
             if resumed and resumed.get("cache_version") == CACHE_VERSION:
-                for resumed_params, resumed_scores, resumed_time in zip(
+                resumed_fidelities = resumed.get("candidate_fidelity", [])
+                for resumed_index, (resumed_params, resumed_scores, resumed_time) in enumerate(zip(
                         resumed.get("params", []), resumed.get("fold_scores", []),
-                        resumed.get("times", [])):
-                    if resumed_scores and float(np.mean(resumed_scores)) > float(self.error_score):
+                        resumed.get("times", []))):
+                    resumed_fidelity = (resumed_fidelities[resumed_index]
+                                        if resumed_index < len(resumed_fidelities) else "full")
+                    if (resumed_fidelity == "full" and resumed_scores
+                            and float(np.mean(resumed_scores)) > float(self.error_score)):
                         resumed_key = _canonical_candidate_key(resumed_params, base_params=base_params)
                         cache[resumed_key + "|full|1.0|" + str(len(resumed_scores))] = (
                             [float(v) for v in resumed_scores], float(resumed_time or 0.0),
@@ -7288,12 +7294,17 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             screen_folds = max(1, int(getattr(self, "multi_fidelity_screen_folds", 1) or 1))
             if not getattr(self, "multi_fidelity_enabled", False) or len(cv_splits) <= screen_folds:
                 return evaluate_pop(pop, gen_idx)
+            full_from_generation = getattr(self, "multi_fidelity_full_from_generation", None)
+            if full_from_generation is not None and gen_idx >= int(full_from_generation):
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"[GA gen {gen_idx} multi-fidelity] full {len(cv_splits)}-fold generation", flush=True)
+                return evaluate_pop(pop, gen_idx)
             screen_means, screen_results, screen_cache_hits = evaluate_pop(
                 pop, gen_idx, splits=cv_splits[:screen_folds], fidelity="screen",
                 record_indices=None,
                 epoch_fraction=float(getattr(self, "multi_fidelity_screen_epoch_fraction", 0.5) or 0.5),
                 return_results=True)
-            promoted = promoted_candidate_indices(
+            promoted = [] if full_from_generation is not None else promoted_candidate_indices(
                 screen_means,
                 promote_fraction=float(getattr(self, "multi_fidelity_promote_fraction", 0.5) or 0.5),
                 exploration_fraction=float(getattr(self, "multi_fidelity_exploration_fraction", 0.0) or 0.0),
@@ -7302,7 +7313,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 plan = staged_fold_plan(len(pop), len(cv_splits), screen_folds,
                                         float(getattr(self, "multi_fidelity_promote_fraction", 0.5) or 0.5))
                 print(f"[GA gen {gen_idx} multi-fidelity] screen {screen_folds} fold, promoted {promoted} "
-                      f"fits {plan['staged_fits']}/{plan['full_fits']}", flush=True)
+                      f"full_from_generation={full_from_generation} fits {plan['staged_fits']}/{plan['full_fits']}", flush=True)
             fitness = list(screen_means)
             promoted_pop = [pop[index] for index in promoted]
             promoted_means = evaluate_pop(promoted_pop, gen_idx, fidelity="full",
@@ -7445,7 +7456,8 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         self.elite_reevaluation_results_ = []
         elite_winner_index = None
         elite_folds = int(self.elite_reevaluation_folds or 0)
-        if elite_folds > len(cv_splits) and all_params:
+        has_screen_only = any(fidelity == "screen_only" for fidelity in all_candidate_fidelity)
+        if elite_folds >= 2 and all_params and (elite_folds > len(cv_splits) or has_screen_only):
             search_means = [float(np.mean(scores)) for scores in all_fold_scores]
             ranked = sorted(range(len(all_params)), key=lambda i: search_means[i], reverse=True)
             elite_indices: List[int] = []
@@ -7476,12 +7488,19 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                         f"({len(cv_splits)} fold) -> re-scoring on {elite_folds} folds",
                         flush=True,
                     )
-                fold_scores, elapsed, _, _, _ = _evaluate_candidate_cv(
-                    self.estimator, all_params[index], X, y, groups, cv, self.scoring,
-                    error_score=float(self.error_score),
-                    fold_splits=elite_splits,
-                    fold_devices=devices if len(devices) > 1 else None,
-                )
+                elite_cache_key = (_canonical_candidate_key(all_params[index], base_params=base_params)
+                                   + f"|full|1.0|{elite_folds}")
+                if elite_folds == len(cv_splits) and elite_cache_key in cache:
+                    fold_scores, elapsed, _, _, _ = cache[elite_cache_key]
+                    if self.verbose and int(self.verbose) > 0:
+                        print(f"[Elite re-evaluation {rank}/{len(elite_indices)}] cached full result", flush=True)
+                else:
+                    fold_scores, elapsed, _, _, _ = _evaluate_candidate_cv(
+                        self.estimator, all_params[index], X, y, groups, cv, self.scoring,
+                        error_score=float(self.error_score),
+                        fold_splits=elite_splits,
+                        fold_devices=devices if len(devices) > 1 else None,
+                    )
                 elite_mean = float(np.mean(fold_scores))
                 self.elite_reevaluation_results_.append({
                     "candidate_index": int(index),
