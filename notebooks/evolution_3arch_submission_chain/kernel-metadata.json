@@ -1,0 +1,26 @@
+{
+ "id": "keithmarange/multibranch-evolution-3arch-submission",
+ "title": "multibranch evolution 3arch submission",
+ "code_file": "multibranch-evolution-3arch-submission.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": false,
+ "dataset_sources": [
+  "keithmarange/geminiargonmultibranch"
+ ],
+ "kernel_sources": [
+  "keithmarange/multibranch-evolution-3arch",
+  "keithmarange/multibranch-bayes-pruned",
+  "keithmarange/multibranch-evolution",
+  "keithmarange/multibranch-candidate29-score-increase",
+  "keithmarange/multibranch-evolution-3arch-ensemble",
+  "packagemanager/pm-155418757-at-12-29-2026-21-44-37"
+ ],
+ "competition_sources": [
+  "cmi-detect-behavior-with-sensor-data"
+ ],
+ "machine_shape": "NvidiaTeslaT4"
+}
