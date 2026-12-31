@@ -5009,6 +5009,56 @@ class RoutedSensorEnsemblePredictor:
         return "Text on phone" if prediction == "non_bfrb" else prediction
 
 
+class WeightedRoutedEnsemblePredictor(RoutedSensorEnsemblePredictor):
+    """Geometric blend of weighted all-sensor members plus IMU routing."""
+
+    def __init__(self, all_sensor_classifiers, all_sensor_weights, imu_only_classifier, all_sensor_weight):
+        super().__init__(all_sensor_classifiers[0], imu_only_classifier, all_sensor_weight)
+        self.all_sensor_classifiers = list(all_sensor_classifiers)
+        weights = np.asarray(all_sensor_weights, dtype=float)
+        self.all_sensor_weights = weights / weights.sum()
+
+    def __call__(self, sequence_df, demo_df=None):
+        # Reuse frame preparation by temporarily swapping in a combined proxy:
+        # simplest correct route: compute each member on prepared frame via parent logic duplicated minimally.
+        sequence_frame = sequence_df.to_pandas() if hasattr(sequence_df, "to_pandas") else sequence_df.copy()
+        sequence_frame = sequence_frame.copy()
+        if demo_df is not None:
+            demo_frame = demo_df.to_pandas() if hasattr(demo_df, "to_pandas") else demo_df.copy()
+            if "subject" in sequence_frame.columns and "subject" in demo_frame.columns:
+                sequence_frame = sequence_frame.merge(demo_frame, on="subject", how="left", suffixes=("", "_demo"))
+        if "sequence_id" not in sequence_frame.columns:
+            sequence_frame["sequence_id"] = "test_seq"
+        if "sequence_counter" not in sequence_frame.columns:
+            sequence_frame["sequence_counter"] = range(len(sequence_frame))
+        for column_name, default_value in [("subject","test_subject"),("gesture","non_bfrb"),("orientation","Unknown"),("sequence_type","Non-Target"),("is_target",0),("bfrb","non_bfrb"),("gesture_position","Unknown"),("gesture_action","non_bfrb")]:
+            if column_name not in sequence_frame.columns:
+                sequence_frame[column_name] = default_value
+        sensor_columns = [c for c in sequence_frame.columns if c.startswith(("thm_","tof_"))]
+        sensor_present = bool(sensor_columns and sequence_frame[sensor_columns].notna().to_numpy().any())
+        try:
+            imu_proba = self.imu_only_classifier.predict_proba(sequence_frame)
+            if sensor_present:
+                logs = None
+                for classifier, weight in zip(self.all_sensor_classifiers, self.all_sensor_weights):
+                    proba = classifier.predict_proba(sequence_frame)
+                    term = weight * np.log(np.clip(proba, 1e-12, 1.0))
+                    logs = term if logs is None else logs + term
+                all_proba = np.exp(logs - logs.max(axis=1, keepdims=True))
+                all_proba = all_proba / all_proba.sum(axis=1, keepdims=True)
+                routed = routed_sensor_ensemble_proba(all_proba, imu_proba, [True], self.all_sensor_weight)
+            else:
+                routed = imu_proba
+            prediction = str(self.classes_[int(np.argmax(routed[0]))])
+        except Exception as exception:
+            print("predict fallback:", repr(exception), flush=True)
+            prediction = "non_bfrb"
+        self.predicted_count += 1
+        if self.predicted_count % 200 == 0:
+            print("predicted", self.predicted_count, flush=True)
+        return "Text on phone" if prediction == "non_bfrb" else prediction
+
+
 def _concat_chunk_dicts(dicts: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     if len(dicts) == 1:
         return dict(dicts[0])
