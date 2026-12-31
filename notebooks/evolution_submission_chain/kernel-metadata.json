@@ -12,9 +12,10 @@
         "keithmarange/geminiargonmultibranch"
     ],
     "kernel_sources": [
+        "keithmarange/multibranch-bayes-pruned",
         "keithmarange/multibranch-evolution",
-        "keithmarange/multibranch-imu-ensemble-training",
         "keithmarange/multibranch-candidate29-score-increase",
+        "keithmarange/multibranch-bayes-ensemble",
         "packagemanager/pm-155418757-at-12-29-2026-21-44-37"
     ],
     "competition_sources": [
