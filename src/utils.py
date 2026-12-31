@@ -32,6 +32,7 @@ import pandas as pd
 from scipy import signal as sps
 from scipy.spatial.transform import Rotation
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
+from sklearn.ensemble import ExtraTreesRegressor
 from sklearn.metrics import classification_report, f1_score
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit, KFold, ParameterGrid, ParameterSampler
 from sklearn.preprocessing import LabelEncoder
@@ -314,6 +315,190 @@ def _clear_speed_cache() -> None:
         _SPEED_CACHE.clear()
         _SPEED_CACHE_SIZES.clear()
         _SPEED_CACHE_BYTES = 0
+
+def extraction_cache_fingerprint(params: Mapping[str, Any]) -> str:
+    """Fingerprint only extraction genes; model/optimizer genes never invalidate."""
+    extraction_items = {}
+    for key in sorted(params, key=str):
+        name = str(key)
+        bare_name = name[len("estimator__"):] if name.startswith("estimator__") else name
+        if bare_name.startswith("extractor__") or bare_name == "extractor":
+            extraction_items[bare_name] = params[key]
+    return _hash_parts([CACHE_VERSION, "extraction-fingerprint", extraction_items])
+
+def speed_cache_fingerprint() -> str:
+    """Cheap fingerprint of resident cache keys for checkpoint provenance."""
+    with _SPEED_CACHE_LOCK:
+        keys = sorted(_SPEED_CACHE)
+    return _hash_parts([CACHE_VERSION, keys, _speed_cache_bytes()])
+
+def staged_fold_plan(n_candidates: int, n_folds: int, screen_folds: int = 1,
+                     promote_fraction: float = 0.5) -> Dict[str, int]:
+    """Fit counts for screen-then-promote multi-fidelity evaluation."""
+    candidates = max(0, int(n_candidates))
+    folds = max(1, int(n_folds))
+    screen = min(folds, max(1, int(screen_folds)))
+    promoted = min(candidates, max(1, int(math.ceil(candidates * float(promote_fraction))))) if candidates else 0
+    full_fits = candidates * folds
+    staged_fits = candidates * screen + promoted * folds
+    return {"candidates": candidates, "n_folds": folds, "screen_folds": screen,
+            "promoted": promoted, "full_fits": full_fits,
+            "staged_fits": staged_fits, "fits_saved": full_fits - staged_fits}
+
+def promoted_candidate_indices(scores: Sequence[float], promote_fraction: float = 0.5,
+                               exploration_fraction: float = 0.0,
+                               rng: Optional[np.random.Generator] = None) -> List[int]:
+    """Top screen scores plus optional random exploration picks, sorted by position."""
+    values = np.asarray(scores, dtype=float)
+    if not len(values):
+        return []
+    promote_count = min(len(values), max(1, int(math.ceil(len(values) * float(promote_fraction)))))
+    ranked = list(np.argsort(-np.where(np.isfinite(values), values, -np.inf), kind="stable"))
+    promoted = ranked[:promote_count]
+    exploration_count = int(round(len(values) * float(exploration_fraction)))
+    remaining = [index for index in ranked[promote_count:]]
+    if exploration_count and remaining:
+        generator = rng or np.random.default_rng(42)
+        picks = generator.choice(remaining, size=min(exploration_count, len(remaining)), replace=False)
+        promoted.extend(int(index) for index in np.atleast_1d(picks))
+    return sorted(int(index) for index in promoted)
+
+def _surrogate_feature_matrix(candidates: Sequence[Mapping[str, Any]],
+                              reference: Sequence[Mapping[str, Any]]) -> np.ndarray:
+    keys = sorted({str(key) for row in reference for key in row})
+    columns: List[np.ndarray] = []
+    for key in keys:
+        reference_values = [row.get(key) for row in reference]
+        numeric_values = []
+        for value in reference_values:
+            try:
+                numeric_values.append(float(value))
+            except (TypeError, ValueError):
+                numeric_values.append(np.nan)
+        if np.isfinite(numeric_values).mean() >= 0.8:
+            finite = np.asarray(numeric_values, dtype=float)
+            fill_value = float(np.nanmedian(finite)) if np.isfinite(finite).any() else 0.0
+            candidate_values = []
+            for row in candidates:
+                try:
+                    candidate_values.append(float(row.get(key)))
+                except (TypeError, ValueError):
+                    candidate_values.append(fill_value)
+            values = np.where(np.isfinite(candidate_values), candidate_values, fill_value)
+            if np.all(values > 0) and np.nanmax(finite) / max(np.nanmin(finite[finite > 0], initial=1.0), 1e-12) > 100:
+                values = np.log10(values)
+            columns.append(values.astype(float))
+        else:
+            categories = sorted({str(value) for value in reference_values})[:16]
+            for category in categories:
+                columns.append(np.asarray([str(row.get(key)) == category for row in candidates], dtype=float))
+    if not columns:
+        return np.zeros((len(candidates), 1), dtype=float)
+    return np.column_stack(columns)
+
+def select_surrogate_offspring(children: Sequence[Mapping[str, Any]],
+                               history_params: Sequence[Mapping[str, Any]],
+                               history_scores: Sequence[float], keep_count: int,
+                               exploration_fraction: float = 0.2,
+                               rng: Optional[np.random.Generator] = None) -> List[Dict[str, Any]]:
+    """Rank oversampled offspring with a surrogate; keep exploration picks.
+
+    Predicted scores only discard likely-poor offspring. Selected children
+    are still really trained, so surrogate scores never become fitness.
+    """
+    keep = min(len(children), max(1, int(keep_count)))
+    if len(children) <= keep or len(history_params) < 8:
+        return [dict(child) for child in children[:keep]]
+    history_matrix = _surrogate_feature_matrix(history_params, history_params)
+    child_matrix = _surrogate_feature_matrix(children, history_params)
+    if child_matrix.shape[1] != history_matrix.shape[1]:
+        return [dict(child) for child in children[:keep]]
+    model = ExtraTreesRegressor(n_estimators=120, min_samples_leaf=2,
+                                n_jobs=1, random_state=42)
+    model.fit(history_matrix, np.asarray(history_scores, dtype=float))
+    predicted = model.predict(child_matrix)
+    selected = promoted_candidate_indices(
+        list(predicted), promote_fraction=max(0.0, (keep / len(children)) * (1.0 - float(exploration_fraction))),
+        exploration_fraction=float(exploration_fraction) * keep / len(children), rng=rng)
+    if len(selected) < keep:
+        ranked = list(np.argsort(-predicted, kind="stable"))
+        for index in ranked:
+            if int(index) not in selected:
+                selected.append(int(index))
+            if len(selected) >= keep:
+                break
+    return [dict(children[index]) for index in sorted(selected[:keep])]
+
+def prune_search_space(space: Mapping[str, Any], history_params: Sequence[Mapping[str, Any]],
+                       history_scores: Sequence[float], keep_fraction: float = 0.5) -> Dict[str, Any]:
+    """Narrow descriptors around the best historical candidates (opt-in)."""
+    if not history_params:
+        return dict(space)
+    keep_count = min(len(history_params), max(1, int(math.ceil(len(history_params) * float(keep_fraction)))))
+    ranked = np.argsort(-np.asarray(history_scores, dtype=float), kind="stable")[:keep_count]
+    best_rows = [history_params[int(index)] for index in ranked]
+    pruned: Dict[str, Any] = {}
+    for key, descriptor in space.items():
+        values = [row.get(key) for row in best_rows if key in row]
+        choices = getattr(descriptor, "choices", None)
+        if choices is not None and values:
+            kept_choices = [choice for choice in choices if choice in values]
+            pruned[key] = ECat(kept_choices or list(choices))
+        elif hasattr(descriptor, "lower") and hasattr(descriptor, "upper") and values:
+            numeric = np.asarray([float(value) for value in values], dtype=float)
+            lower = max(float(descriptor.lower), float(np.min(numeric)))
+            upper = min(float(descriptor.upper), float(np.max(numeric)))
+            if isinstance(descriptor, EInt):
+                pruned[key] = EInt(int(math.floor(lower)), int(math.ceil(upper)))
+            else:
+                pruned[key] = EFloat(lower, upper, distribution=getattr(descriptor, "distribution", "uniform"))
+        else:
+            pruned[key] = descriptor
+    return pruned
+
+def maybe_compile_model(model: Any, enabled: bool = False,
+                        mode: str = "reduce-overhead", device: Any = "cpu"):
+    """Opt-in torch.compile with fallback; returns (model, seconds, error)."""
+    if not enabled:
+        return model, 0.0, None
+    started_at = time.monotonic()
+    try:
+        compiled = torch.compile(model, mode=str(mode))
+        return compiled, time.monotonic() - started_at, None
+    except Exception as exc:
+        return model, time.monotonic() - started_at, f"{type(exc).__name__}: {exc}"
+
+def build_adam_optimizer(parameters: Any, optimizer_name: str, learning_rate: float,
+                         weight_decay: float, device: Any = "cpu",
+                         use_fused: bool = False) -> Any:
+    """Adam/AdamW, fused only when opted in on CUDA and supported."""
+    optimizer_class = torch.optim.AdamW if str(optimizer_name).lower() == "adamw" else torch.optim.Adam
+    kwargs: Dict[str, Any] = {"lr": float(learning_rate), "weight_decay": float(weight_decay)}
+    if use_fused and _amp_enabled(device):
+        try:
+            return optimizer_class(parameters, fused=True, **kwargs)
+        except (TypeError, RuntimeError):
+            pass
+    return optimizer_class(parameters, **kwargs)
+
+def should_abort_hopeless_fold(epoch: int, min_epochs: int, val_loss: float,
+                               first_val_loss: Optional[float], loss_factor: float = 2.0,
+                               absolute_threshold: Optional[float] = None) -> bool:
+    if int(epoch) < max(1, int(min_epochs)) or not np.isfinite(val_loss):
+        return False
+    if absolute_threshold is not None and float(val_loss) > float(absolute_threshold):
+        return True
+    return bool(first_val_loss is not None and np.isfinite(first_val_loss)
+                and float(val_loss) > float(loss_factor) * max(float(first_val_loss), 1e-12))
+
+def adaptive_patience(base_patience: int, epoch: int, total_epochs: int,
+                      enabled: bool = False) -> int:
+    patience = max(0, int(base_patience))
+    if not enabled or patience <= 1:
+        return patience
+    if int(epoch) >= max(1, int(total_epochs) // 2):
+        return max(1, patience // 2)
+    return patience
 
 def _ram_status_gb() -> Tuple[Optional[float], Optional[float]]:
     """(process peak RSS GB, system available RAM GB); None when unknown."""
@@ -2723,7 +2908,7 @@ TSAI_ARCHS = (
     "InceptionTimePlus", "ResNetPlus", "FCNPlus", "TCN",
     "TSTPlus", "GRUPlus", "LSTMPlus", "XCMPlus", "Conv1d",
     "se_resnet_bigru", "se_resnet_bilstm", "coord_temp_cnn_mhsa",
-    "transformer_gru", "modernbert_seq", "vision_2d_grid",
+    "transformer_gru", "modernbert_seq", "vision_2d_grid", "bigru_attention",
 )
 FUSION_TYPES = ("concat", "attention", "gated", "cross_attention")
 POOLING_MODES = ("default", "concat_pool", "attention")
@@ -2923,6 +3108,47 @@ class _CoordTempCNNMHSABackbone(nn.Module):
         return self.head((seq * w).sum(dim=1))
 
 
+class _BiGRUAttentionBackbone(nn.Module):
+    """Conv stem + bidirectional GRU + additive attention pooling."""
+
+    def __init__(self, c_in: int, c_out: int, nf: int = 64, depth: int = 2,
+                 ks: int = 7, conv_dropout: float = 0.0, fc_dropout: float = 0.0,
+                 use_bn: bool = True, act: str = "gelu", bidirectional: bool = True):
+        super().__init__()
+        nf = max(8, int(nf))
+        ks = max(3, int(ks)) | 1
+        blocks: List[nn.Module] = []
+        in_ch = int(c_in)
+        for _ in range(max(1, int(depth))):
+            blocks.append(nn.Sequential(
+                nn.Conv1d(in_ch, nf, kernel_size=ks, padding=ks // 2, bias=not use_bn),
+                nn.BatchNorm1d(nf) if use_bn else nn.Identity(),
+                _make_activation(act),
+                nn.Dropout(float(conv_dropout)) if conv_dropout > 0 else nn.Identity(),
+            ))
+            in_ch = nf
+        self.blocks = nn.ModuleList(blocks)
+        self.gru = nn.GRU(nf, nf, num_layers=1, batch_first=True,
+                          bidirectional=bool(bidirectional))
+        rnn_out = nf * (2 if bidirectional else 1)
+        self.attn = nn.Sequential(
+            nn.Linear(rnn_out, max(8, nf // 2)), nn.Tanh(),
+            nn.Linear(max(8, nf // 2), 1))
+        self.head = nn.Sequential(
+            nn.Dropout(float(fc_dropout)) if fc_dropout > 0 else nn.Identity(),
+            nn.Linear(rnn_out, int(c_out)),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hidden = x
+        for block in self.blocks:
+            output = block(hidden)
+            hidden = output + hidden if output.shape == hidden.shape else output
+        sequence, _ = self.gru(hidden.transpose(1, 2))
+        weights = torch.softmax(self.attn(sequence), dim=1)
+        return self.head((sequence * weights).sum(dim=1))
+
+
 class _TransformerGRUBackbone(nn.Module):
     """TransformerEncoder + BiGRU hybrid (3rd place style)."""
 
@@ -3059,6 +3285,12 @@ def build_tsai_backbone(
         return _CoordTempCNNMHSABackbone(
             c_in, c_out, nf=nf, depth=depth, ks=ks, num_heads=num_heads,
             conv_dropout=c_drop, fc_dropout=fc_drop, use_bn=bool(use_batchnorm), act=activation,
+        )
+    if arch == "bigru_attention":
+        return _BiGRUAttentionBackbone(
+            c_in, c_out, nf=nf, depth=depth, ks=ks,
+            conv_dropout=c_drop, fc_dropout=fc_drop, use_bn=bool(use_batchnorm),
+            act=activation, bidirectional=bool(rnn_bidirectional),
         )
     if arch == "transformer_gru":
         return _TransformerGRUBackbone(
@@ -3755,6 +3987,14 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         early_stopping_patience: int = 10,
         min_epochs: int = 0,
         restore_best_weights: bool = True,
+        adaptive_early_stopping: bool = False,
+        hopeless_abort_enabled: bool = False,
+        hopeless_abort_min_epochs: int = 3,
+        hopeless_abort_loss_factor: float = 2.0,
+        hopeless_abort_val_loss_threshold: Optional[float] = None,
+        use_fused_optimizer: bool = False,
+        use_torch_compile: bool = False,
+        torch_compile_mode: str = "reduce-overhead",
         # --- validation & evaluation ---
         validation_split: float = 0.15,
         validation_group_column: Optional[str] = None,
@@ -3857,6 +4097,14 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.early_stopping_patience = early_stopping_patience
         self.min_epochs = min_epochs
         self.restore_best_weights = restore_best_weights
+        self.adaptive_early_stopping = adaptive_early_stopping
+        self.hopeless_abort_enabled = hopeless_abort_enabled
+        self.hopeless_abort_min_epochs = hopeless_abort_min_epochs
+        self.hopeless_abort_loss_factor = hopeless_abort_loss_factor
+        self.hopeless_abort_val_loss_threshold = hopeless_abort_val_loss_threshold
+        self.use_fused_optimizer = use_fused_optimizer
+        self.use_torch_compile = use_torch_compile
+        self.torch_compile_mode = torch_compile_mode
         self.validation_split = validation_split
         self.validation_group_column = validation_group_column
         self.sequence_aggregation = sequence_aggregation
@@ -4263,6 +4511,10 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.device_ = self._resolve_device()
 
         self.model_ = self._build_net(branch_specs, static_dim, n_train_classes)
+        self.model_, self.torch_compile_seconds_, self.torch_compile_error_ = maybe_compile_model(
+            self.model_, enabled=bool(getattr(self, "use_torch_compile", False)),
+            mode=str(getattr(self, "torch_compile_mode", "reduce-overhead")),
+            device=self.device_)
         phase_head: Optional[nn.Module] = None
         if self.use_phase_mask_head:
             f_dim = int(self.fusion_units)
@@ -4306,14 +4558,11 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             optimizer: torch.optim.Optimizer = MuonWithAuxAdam(
                 opt_params, lr=eff_lr, weight_decay=float(self.weight_decay), momentum=0.95,
             )
-        elif opt_name == "adamw":
-            optimizer = torch.optim.AdamW(
-                opt_params, lr=eff_lr, weight_decay=float(self.weight_decay),
-            )
-        elif opt_name == "adam":
-            optimizer = torch.optim.Adam(
-                opt_params, lr=eff_lr, weight_decay=float(self.weight_decay),
-            )
+        elif opt_name in {"adamw", "adam"}:
+            optimizer = build_adam_optimizer(
+                opt_params, optimizer_name=opt_name, learning_rate=eff_lr,
+                weight_decay=float(self.weight_decay), device=self.device_,
+                use_fused=bool(getattr(self, "use_fused_optimizer", False)))
         else:
             optimizer = torch.optim.SGD(
                 opt_params, lr=eff_lr,
@@ -4350,6 +4599,7 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         best_val_loss = float("inf")
         best_state: Optional[Dict[str, torch.Tensor]] = None
         self.best_epoch_ = 1
+        self.hopeless_aborted_ = False
         patience_left = int(self.early_stopping_patience)
         present_col_idx = {
             name: train_chunks["static_names"].index(f"present_{name}")
@@ -4430,17 +4680,20 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     b_static = lam * b_static + (1.0 - lam) * b_static[perm]
                     b_y2 = b_y[perm]
 
+                phase_prediction = None
                 with _autocast(self.device_):
                     if phase_head is not None:
                         _, fused = self.model_.encode_with_branches(b_branches, b_masks, b_present, b_static)
                         logits = self.model_.classifier(fused)
-                        p_pred = phase_head(fused).squeeze(-1)
-                        p_tgt = torch.as_tensor(win_phase_target[idx], dtype=torch.float32, device=self.device_)
-                        phase_loss = nn.functional.binary_cross_entropy_with_logits(p_pred, p_tgt)
+                        phase_prediction = phase_head(fused).squeeze(-1)
                     else:
                         logits = self.model_(b_branches, b_masks, b_present, b_static)
-                        phase_loss = None
                 logits = logits.float()
+                phase_loss = None
+                if phase_prediction is not None:
+                    phase_target = torch.as_tensor(win_phase_target[idx], dtype=torch.float32, device=self.device_)
+                    phase_loss = nn.functional.binary_cross_entropy_with_logits(
+                        phase_prediction.float(), phase_target)
 
                 loss = lam * criterion(logits, b_y) + (1.0 - lam) * criterion(logits, b_y2) if lam < 1.0 else criterion(logits, b_y)
                 if phase_loss is not None:
@@ -4513,11 +4766,27 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                 self.best_epoch_ = epoch
                 if self.restore_best_weights:
                     best_state = {k: v.detach().cpu().clone() for k, v in self.model_.state_dict().items()}
-                patience_left = int(self.early_stopping_patience)
+                patience_left = adaptive_patience(
+                    int(self.early_stopping_patience), epoch, total_epochs,
+                    enabled=bool(getattr(self, "adaptive_early_stopping", False)))
             elif int(self.early_stopping_patience) > 0 and epoch >= int(getattr(self, "min_epochs", 0) or 0):
                 patience_left -= 1
                 if patience_left <= 0:
                     break
+            self.hopeless_aborted_ = bool(
+                getattr(self, "hopeless_abort_enabled", False)
+                and should_abort_hopeless_fold(
+                    epoch=epoch,
+                    min_epochs=max(int(getattr(self, "hopeless_abort_min_epochs", 3) or 3),
+                                   int(getattr(self, "min_epochs", 0) or 0)),
+                    val_loss=float(val_loss),
+                    first_val_loss=float(self.history_["val_loss"][0]) if self.history_["val_loss"] else None,
+                    loss_factor=float(getattr(self, "hopeless_abort_loss_factor", 2.0) or 2.0),
+                    absolute_threshold=getattr(self, "hopeless_abort_val_loss_threshold", None)))
+            if self.hopeless_aborted_:
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"  [hopeless abort] epoch {epoch} val_loss={val_loss:.4f}", flush=True)
+                break
 
         self.epochs_run_ = len(self.history_["loss"])
         self.training_budget_elapsed_seconds_ = float(time.monotonic() - budget_started_at)
@@ -4658,23 +4927,24 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             return np.zeros((0, len(self.classes_)), dtype=np.float32)
         bs = max(1, int(self.batch_size))
         out = []
-        with torch.no_grad():
+        with torch.inference_mode():
             for start in range(0, n, bs):
                 idx = np.arange(start, min(n, start + bs))
                 b_branches, b_masks, b_present, b_static = self._slice_batch(chunks, idx)
-                logits = self.model_(b_branches, b_masks, b_present, b_static)
-                if self.tta_mode == "time_stretch_shift":
-                    # Average logits with small forward/backward circular time shifts
-                    l_fwd = self.model_(
-                        {k: torch.roll(v, shifts=max(1, v.shape[1] // 20), dims=1) for k, v in b_branches.items()},
-                        b_masks, b_present, b_static,
-                    )
-                    l_bwd = self.model_(
-                        {k: torch.roll(v, shifts=-max(1, v.shape[1] // 20), dims=1) for k, v in b_branches.items()},
-                        b_masks, b_present, b_static,
-                    )
-                    logits = (logits + l_fwd + l_bwd) / 3.0
-                probs = torch.softmax(logits, dim=-1).cpu().numpy()
+                with _autocast(self.device_):
+                    logits = self.model_(b_branches, b_masks, b_present, b_static)
+                    if self.tta_mode == "time_stretch_shift":
+                        # Average logits with small forward/backward circular time shifts
+                        l_fwd = self.model_(
+                            {k: torch.roll(v, shifts=max(1, v.shape[1] // 20), dims=1) for k, v in b_branches.items()},
+                            b_masks, b_present, b_static,
+                        )
+                        l_bwd = self.model_(
+                            {k: torch.roll(v, shifts=-max(1, v.shape[1] // 20), dims=1) for k, v in b_branches.items()},
+                            b_masks, b_present, b_static,
+                        )
+                        logits = (logits + l_fwd + l_bwd) / 3.0
+                probs = torch.softmax(logits.float(), dim=-1).cpu().numpy()
                 if getattr(self, "_composite_to_primary_", None) is not None:
                     marg = np.zeros((probs.shape[0], len(self.classes_)), dtype=np.float32)
                     for c_idx, p_idx in enumerate(self._composite_to_primary_):
@@ -6621,6 +6891,7 @@ def _save_bayes_search_checkpoint(
             "best_score": max((-v for v in y_obs), default=None),
             "random_state": random_state,
             "cache_version": CACHE_VERSION,
+            "cache_fingerprint": speed_cache_fingerprint(),
             "space_keys": list(keys),
             "saved_at": time.time(),
         })
@@ -6640,6 +6911,8 @@ def _save_evolution_checkpoint(
     random_state: int,
     all_candidate_details: Optional[Sequence[Sequence[Mapping[str, Any]]]] = None,
     candidate_cached: Optional[Sequence[bool]] = None,
+    rng_state: Optional[Mapping[str, Any]] = None,
+    candidate_fidelity: Optional[Sequence[str]] = None,
 ) -> None:
     """Atomically checkpoint evolution progress after every candidate.
 
@@ -6670,7 +6943,10 @@ def _save_evolution_checkpoint(
             "best_params": dict(all_params[best_index]) if best_index is not None else None,
             "best_generation": int(generations_recorded[best_index]) if best_index is not None else None,
             "random_state": random_state,
+            "rng_state": dict(rng_state) if rng_state is not None else None,
+            "candidate_fidelity": [str(v) for v in (candidate_fidelity or [])],
             "cache_version": CACHE_VERSION,
+            "cache_fingerprint": speed_cache_fingerprint(),
             "saved_at": time.time(),
         })
     except Exception as exc:
@@ -6744,6 +7020,19 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         elite_reevaluation_folds: int = 0,
         elite_reevaluation_count: int = 3,
         candidate_time_plot_dir: Optional[str] = None,
+        multi_fidelity_enabled: bool = False,
+        multi_fidelity_screen_folds: int = 1,
+        multi_fidelity_promote_fraction: float = 0.5,
+        multi_fidelity_exploration_fraction: float = 0.1,
+        multi_fidelity_screen_epoch_fraction: float = 0.5,
+        surrogate_enabled: bool = False,
+        surrogate_start_generation: int = 3,
+        surrogate_oversample_factor: int = 3,
+        surrogate_exploration_fraction: float = 0.2,
+        search_space_pruning_enabled: bool = False,
+        search_space_pruning_start_generation: int = 4,
+        search_space_pruning_keep_fraction: float = 0.5,
+        resume_from_checkpoint: bool = False,
     ):
         self.estimator = estimator
         self.checkpoint_path = checkpoint_path
@@ -6751,6 +7040,19 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         self.elite_reevaluation_folds = elite_reevaluation_folds
         self.elite_reevaluation_count = elite_reevaluation_count
         self.candidate_time_plot_dir = candidate_time_plot_dir
+        self.multi_fidelity_enabled = multi_fidelity_enabled
+        self.multi_fidelity_screen_folds = multi_fidelity_screen_folds
+        self.multi_fidelity_promote_fraction = multi_fidelity_promote_fraction
+        self.multi_fidelity_exploration_fraction = multi_fidelity_exploration_fraction
+        self.multi_fidelity_screen_epoch_fraction = multi_fidelity_screen_epoch_fraction
+        self.surrogate_enabled = surrogate_enabled
+        self.surrogate_start_generation = surrogate_start_generation
+        self.surrogate_oversample_factor = surrogate_oversample_factor
+        self.surrogate_exploration_fraction = surrogate_exploration_fraction
+        self.search_space_pruning_enabled = search_space_pruning_enabled
+        self.search_space_pruning_start_generation = search_space_pruning_start_generation
+        self.search_space_pruning_keep_fraction = search_space_pruning_keep_fraction
+        self.resume_from_checkpoint = resume_from_checkpoint
         self.initial_population = initial_population
         self.param_space = param_space if param_space is not None else param_grid
         self.param_grid = param_grid
@@ -6828,19 +7130,42 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         candidate_indices_recorded: List[int] = []
         candidate_cached_recorded: List[bool] = []
         all_candidate_metadata: List[Dict[str, Any]] = []
+        all_candidate_fidelity: List[str] = []
         # Checkpoint after every candidate, like Bayes: a kernel death
         # then loses at most the candidate that was running.
         checkpoint_path = self.checkpoint_path or os.environ.get("CMI_EVOLUTION_CHECKPOINT")
         if checkpoint_path is None and Path("/kaggle/working").exists():
             checkpoint_path = "/kaggle/working/evolution_checkpoint.json"
         self.checkpoint_path_ = checkpoint_path
+        self.resumed_candidate_count_ = 0
+        if getattr(self, "resume_from_checkpoint", False) and checkpoint_path:
+            resumed = _read_bayes_checkpoint(str(checkpoint_path))
+            if resumed and resumed.get("cache_version") == CACHE_VERSION:
+                for resumed_params, resumed_scores, resumed_time in zip(
+                        resumed.get("params", []), resumed.get("fold_scores", []),
+                        resumed.get("times", [])):
+                    if resumed_scores and float(np.mean(resumed_scores)) > float(self.error_score):
+                        resumed_key = _canonical_candidate_key(resumed_params, base_params=base_params)
+                        cache[resumed_key + "|full|1.0|" + str(len(resumed_scores))] = (
+                            [float(v) for v in resumed_scores], float(resumed_time or 0.0),
+                            [float("nan")] * len(resumed_scores), [False] * len(resumed_scores),
+                            [_model_timing_details(None) for _ in resumed_scores])
+                        self.resumed_candidate_count_ += 1
+                if self.verbose and self.resumed_candidate_count_:
+                    print(f"[GA resume] loaded {self.resumed_candidate_count_} cached candidates from checkpoint", flush=True)
 
-        def evaluate_pop(pop: List[Dict[str, Any]], gen_idx: int) -> List[float]:
+        def evaluate_pop(pop: List[Dict[str, Any]], gen_idx: int, splits=None,
+                         fidelity: str = "full", record_indices="all",
+                         epoch_fraction: float = 1.0, return_results: bool = False):
+            active_splits = list(splits) if splits is not None else list(cv_splits)
+            use_parallel_candidates = bool(parallel_candidates or (len(active_splits) == 1 and gpu_workers > 1))
+            use_parallel_folds = bool(parallel_folds and len(active_splits) > 1)
             pending: Dict[str, Tuple[Dict[str, Any], List[int]]] = {}
             results: List[Optional[Tuple[List[float], float, List[float], List[bool]]]] = [None] * len(pop)
             cache_hits = [False] * len(pop)
             for cand_idx, cand in enumerate(pop, start=1):
-                sig = _canonical_candidate_key(cand, base_params=base_params)
+                sig = (_canonical_candidate_key(cand, base_params=base_params)
+                       + f"|{fidelity}|{float(epoch_fraction)}|{len(active_splits)}")
                 if sig in cache:
                     results[cand_idx - 1] = cache[sig]
                     cache_hits[cand_idx - 1] = True
@@ -6848,7 +7173,17 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     pending[sig][1].append(cand_idx - 1)
                     cache_hits[cand_idx - 1] = True
                 else:
-                    pending[sig] = (cand, [cand_idx - 1])
+                    eval_cand = dict(cand)
+                    if float(epoch_fraction) < 1.0:
+                        for epoch_key in ("estimator__epochs", "epochs"):
+                            epoch_value = eval_cand.get(epoch_key, base_params.get(epoch_key))
+                            if epoch_value is not None:
+                                eval_cand[epoch_key] = max(1, int(math.ceil(float(epoch_value) * float(epoch_fraction))))
+                        for cap_key in ("estimator__max_candidate_seconds", "max_candidate_seconds"):
+                            cap_value = eval_cand.get(cap_key, base_params.get(cap_key))
+                            if cap_value is not None:
+                                eval_cand[cap_key] = float(cap_value) * float(epoch_fraction)
+                    pending[sig] = (eval_cand, [cand_idx - 1])
 
             if self.verbose and int(self.verbose) > 0:
                 for cand_idx, cand in enumerate(pop, start=1):
@@ -6859,7 +7194,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     )
 
             pending_items = list(pending.items())
-            if parallel_candidates and pending_items:
+            if use_parallel_candidates and pending_items:
                 # Single-split searches evaluate candidates in parallel;
                 # folds-parallel searches (Keith: keep two folds parallel)
                 # take the sequential-candidate path below and checkpoint
@@ -6873,7 +7208,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                             self.estimator, cand, X, y, groups, cv, self.scoring,
                             error_score=float(self.error_score),
                             device_override=devices[index % gpu_workers],
-                            fold_splits=cv_splits,
+                            fold_splits=active_splits,
                         )
                         for index, (_, (cand, _)) in enumerate(pending_items)
                     ]
@@ -6893,9 +7228,9 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     result = _evaluate_candidate_cv(
                         self.estimator, cand, X, y, groups, cv, self.scoring,
                         error_score=float(self.error_score),
-                        device_override=devices[0] if devices and not parallel_folds else None,
-                        fold_splits=cv_splits,
-                        fold_devices=devices if parallel_folds else None,
+                        device_override=devices[0] if devices and not use_parallel_folds else None,
+                        fold_splits=active_splits,
+                        fold_devices=devices if use_parallel_folds else None,
                     )
                     if float(np.mean(result[0])) > float(self.error_score):  # never cache failures
                         cache[sig] = result
@@ -6904,14 +7239,26 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     # Record + checkpoint this candidate now, before the
                     # next one starts. Cached positions before it record
                     # first so all_params stays in population order.
-                    for earlier_index in range(first_index):
-                        if results[earlier_index] is not None:
-                            record_candidate(gen_idx, pop, results, cache_hits, earlier_index)
-                    record_candidate(gen_idx, pop, results, cache_hits, first_index)
+                    if record_indices is not None:
+                        for earlier_index in range(first_index):
+                            if results[earlier_index] is not None:
+                                record_candidate(gen_idx, pop, results, cache_hits, earlier_index,
+                                                 record_index=(earlier_index if record_indices == "all" else record_indices[earlier_index]),
+                                                 fidelity=fidelity, population_size=len(pop) if record_indices == "all" else pop_size)
+                        record_candidate(gen_idx, pop, results, cache_hits, first_index,
+                                         record_index=(first_index if record_indices == "all" else record_indices[first_index]),
+                                         fidelity=fidelity, population_size=len(pop) if record_indices == "all" else pop_size)
 
             means: List[float] = []
             for cand_idx in range(1, len(pop) + 1):
-                mean_sc = record_candidate(gen_idx, pop, results, cache_hits, cand_idx - 1)
+                if record_indices is None:
+                    mean_sc = float(np.mean(results[cand_idx - 1][0]))
+                else:
+                    mean_sc = record_candidate(
+                        gen_idx, pop, results, cache_hits, cand_idx - 1,
+                        record_index=(cand_idx - 1 if record_indices == "all" else record_indices[cand_idx - 1]),
+                        fidelity=fidelity,
+                        population_size=len(pop) if record_indices == "all" else pop_size)
                 means.append(mean_sc)
             if self.verbose and int(self.verbose) > 0:
                 generation_delta = {}
@@ -6921,7 +7268,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                             generation_delta[key] = generation_delta.get(key, 0) + int(value)
                 print(f"[GA gen {gen_idx} cache] {format_speed_cache_delta(generation_delta)} {_format_ram_status()}", flush=True)
             plot_dir = self.candidate_time_plot_dir or ("/kaggle/working" if Path("/kaggle/working").exists() else None)
-            if plot_dir:
+            if plot_dir and record_indices is not None:
                 try:
                     from fold_time_utils import plot_candidate_time_distributions
                     extraction_values = [d.get("extraction_seconds") for details in all_candidate_details for d in details]
@@ -6933,11 +7280,52 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                             [bool(d.get("fit_stopped")) for details in all_candidate_details for d in details], plot_dir)
                 except Exception as exc:
                     warnings.warn(f"Candidate time plots failed: {exc}", RuntimeWarning)
+            if return_results:
+                return means, results, cache_hits
             return means
+
+        def evaluate_pop_staged(pop: List[Dict[str, Any]], gen_idx: int) -> List[float]:
+            screen_folds = max(1, int(getattr(self, "multi_fidelity_screen_folds", 1) or 1))
+            if not getattr(self, "multi_fidelity_enabled", False) or len(cv_splits) <= screen_folds:
+                return evaluate_pop(pop, gen_idx)
+            screen_means, screen_results, screen_cache_hits = evaluate_pop(
+                pop, gen_idx, splits=cv_splits[:screen_folds], fidelity="screen",
+                record_indices=None,
+                epoch_fraction=float(getattr(self, "multi_fidelity_screen_epoch_fraction", 0.5) or 0.5),
+                return_results=True)
+            promoted = promoted_candidate_indices(
+                screen_means,
+                promote_fraction=float(getattr(self, "multi_fidelity_promote_fraction", 0.5) or 0.5),
+                exploration_fraction=float(getattr(self, "multi_fidelity_exploration_fraction", 0.0) or 0.0),
+                rng=rng)
+            if self.verbose and int(self.verbose) > 0:
+                plan = staged_fold_plan(len(pop), len(cv_splits), screen_folds,
+                                        float(getattr(self, "multi_fidelity_promote_fraction", 0.5) or 0.5))
+                print(f"[GA gen {gen_idx} multi-fidelity] screen {screen_folds} fold, promoted {promoted} "
+                      f"fits {plan['staged_fits']}/{plan['full_fits']}", flush=True)
+            fitness = list(screen_means)
+            promoted_pop = [pop[index] for index in promoted]
+            promoted_means = evaluate_pop(promoted_pop, gen_idx, fidelity="full",
+                                          record_indices=promoted)
+            for index, mean_score in zip(promoted, promoted_means):
+                fitness[index] = mean_score
+            for index in range(len(pop)):
+                if index in promoted:
+                    continue
+                fold_scores, elapsed, fold_times, fold_stopped, fold_details = screen_results[index]
+                expanded_scores = [float(fold_scores[i % len(fold_scores)]) for i in range(len(cv_splits))]
+                expanded_result = (expanded_scores, float(elapsed),
+                                   list(fold_times) + [float("nan")] * (len(cv_splits) - len(fold_times)),
+                                   list(fold_stopped) + [False] * (len(cv_splits) - len(fold_stopped)),
+                                   list(fold_details) + [_model_timing_details(None)] * (len(cv_splits) - len(fold_details)))
+                record_candidate(gen_idx, pop, [expanded_result if i == index else None for i in range(len(pop))],
+                                 screen_cache_hits, index, record_index=index,
+                                 fidelity="screen_only", population_size=len(pop))
+            return fitness
 
         recorded_positions = set()
 
-        def record_candidate(gen_idx, pop, results, cache_hits, index):
+        def record_candidate(gen_idx, pop, results, cache_hits, index, record_index=None, fidelity="full", population_size=None):
             """Append one candidate to results, print RAM, checkpoint.
 
             Idempotent per (generation, position): the sequential path
@@ -6950,7 +7338,8 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 raise RuntimeError("Evolutionary candidate evaluation produced no result")
             fold_scores, elapsed, fold_times, fold_budget_stopped, fold_details = result
             mean_sc = float(np.mean(fold_scores))
-            position = (gen_idx, index)
+            recorded_index = int(index if record_index is None else record_index)
+            position = (gen_idx, recorded_index)
             if position in recorded_positions:
                 return mean_sc
             recorded_positions.add(position)
@@ -6961,10 +7350,13 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             all_fold_scores.append(fold_scores)
             all_times.append(elapsed)
             generations_recorded.append(int(gen_idx))
-            candidate_indices_recorded.append(int(index + 1))
+            candidate_indices_recorded.append(int(recorded_index + 1))
             candidate_cached_recorded.append(bool(cached_hit))
+            all_candidate_fidelity.append(str(fidelity))
             all_candidate_metadata.append(
-                {"generation": int(gen_idx), "position": int(index + 1), "cached": bool(cached_hit)}
+                {"generation": int(gen_idx), "position": int(recorded_index + 1),
+                 "cached": bool(cached_hit), "fidelity": str(fidelity),
+                 "extraction_fingerprint": extraction_cache_fingerprint(decoded)}
             )
             # Cached elites were not re-evaluated this generation;
             # NaN keeps the fold-time graph counting each real fold once.
@@ -6981,16 +7373,18 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 all_params, all_fold_scores, all_times, all_fold_times,
                 int(self.random_state or 42), all_candidate_details,
                 candidate_cached=candidate_cached_recorded,
+                rng_state=rng.bit_generator.state,
+                candidate_fidelity=all_candidate_fidelity,
             )
             if self.verbose and int(self.verbose) > 0:
                 tag = " (cached)" if cached_hit else ""
                 print(
-                    f"[GA gen {gen_idx}/{n_gen} | cand {index + 1}/{len(pop)}] "
+                    f"[GA gen {gen_idx}/{n_gen} | cand {recorded_index + 1}/{population_size or len(pop)}] "
                     f"cv_score={mean_sc:.4f} ({elapsed:.1f}s){tag}",
                     flush=True,
                 )
                 print(
-                    f"[RAM gen {gen_idx}/{n_gen} | cand {index + 1}/{len(pop)}] "
+                    f"[RAM gen {gen_idx}/{n_gen} | cand {recorded_index + 1}/{population_size or len(pop)}] "
                     f"{_format_ram_status()}",
                     flush=True,
                 )
@@ -6999,14 +7393,32 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     print(f"[candidate time] t_extract={detail.get('extraction_seconds')}s t_fit={detail.get('fit_seconds')}s t_total={detail.get('total_seconds')}s {format_speed_cache_delta(detail.get('cache_stats_delta') or {})}", flush=True)
             return mean_sc
 
-        fitness = evaluate_pop(population, 0)
+        fitness = evaluate_pop_staged(population, 0)
         c_prob = float(self.crossover_probability if self.crossover_probability is not None else self.crossover_prob)
+        search_space_pruned = False
         for gen_i in range(1, n_gen + 1):
+            if (getattr(self, "search_space_pruning_enabled", False) and not search_space_pruned
+                    and gen_i >= int(getattr(self, "search_space_pruning_start_generation", 4) or 4)
+                    and all_params):
+                space = prune_search_space(
+                    space, all_params,
+                    [float(np.mean(scores)) for scores in all_fold_scores],
+                    keep_fraction=float(getattr(self, "search_space_pruning_keep_fraction", 0.5) or 0.5))
+                search_space_pruned = True
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"[GA gen {gen_i}] search space pruned around best historical candidates", flush=True)
             next_pop: List[Dict[str, Any]] = []
             if self.elitism and len(population):
                 best_i = int(np.argmax(fitness))
                 next_pop.append(dict(population[best_i]))
-            while len(next_pop) < pop_size:
+            needed_children = pop_size - len(next_pop)
+            surrogate_active = bool(
+                getattr(self, "surrogate_enabled", False)
+                and gen_i >= int(getattr(self, "surrogate_start_generation", 3) or 3)
+                and len(all_params) >= 8)
+            target_children = needed_children * max(1, int(getattr(self, "surrogate_oversample_factor", 3) or 3)) if surrogate_active else needed_children
+            generated_children: List[Dict[str, Any]] = []
+            while len(generated_children) < target_children:
                 t_size = min(len(population), max(2, int(self.tournament_size)))
                 idx1 = rng.choice(len(population), size=t_size, replace=False)
                 p1 = population[int(idx1[int(np.argmax([fitness[i] for i in idx1]))])]
@@ -7014,9 +7426,17 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 p2 = population[int(idx2[int(np.argmax([fitness[i] for i in idx2]))])]
                 child = self._crossover(p1, p2, rng) if rng.random() < c_prob else dict(p1)
                 child = self._mutate(child, space, rng)
-                next_pop.append(child)
+                generated_children.append(child)
+            if surrogate_active:
+                generated_children = select_surrogate_offspring(
+                    generated_children, all_params,
+                    [float(np.mean(scores)) for scores in all_fold_scores],
+                    keep_count=needed_children,
+                    exploration_fraction=float(getattr(self, "surrogate_exploration_fraction", 0.2) or 0.2),
+                    rng=rng)
+            next_pop.extend(generated_children[:needed_children])
             population = next_pop
-            fitness = evaluate_pop(population, gen_i)
+            fitness = evaluate_pop_staged(population, gen_i)
 
         # Elite re-evaluation (Keith, 29 Dec): search fitness is cheap
         # (1 fold), so re-score the top distinct elites on more folds
