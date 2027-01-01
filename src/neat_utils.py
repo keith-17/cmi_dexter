@@ -91,7 +91,7 @@ def extract_sequence_features(train_df: pd.DataFrame, max_features: int = 192) -
     parts.append(diff_grouped.std().add_suffix("_diff_std"))
     features = pd.concat(parts, axis=1)
     features["sequence_length"] = grouped.size().astype(float)
-    meta_cols = [c for c in ["sequence_id", "subject", "gesture", "is_target"] if c in train_df.columns]
+    meta_cols = [c for c in ["sequence_id", "subject", "gesture", "is_target", "sequence_type"] if c in train_df.columns]
     meta = train_df[meta_cols].drop_duplicates("sequence_id").set_index("sequence_id")
     meta = meta.reindex(features.index).reset_index()
     matrix = features.to_numpy(dtype=np.float64)
