@@ -118,6 +118,7 @@ fitness_criterion     = max
 fitness_threshold     = 0.95
 pop_size              = {int(pop_size)}
 reset_on_extinction   = True
+no_fitness_termination = False
 
 [DefaultGenome]
 activation_default      = tanh
