@@ -136,13 +136,13 @@ bias_mutate_rate         = 0.3
 bias_replace_rate        = 0.05
 compatibility_disjoint_coefficient = 1.0
 compatibility_weight_coefficient   = 0.5
-conn_add_prob            = 0.08
+conn_add_prob            = 0.15
 conn_delete_prob         = 0.03
 enabled_default          = True
 enabled_mutate_rate      = 0.01
 feed_forward             = True
-initial_connection       = partial_direct 0.05
-node_add_prob            = 0.04
+initial_connection       = partial_direct 0.20
+node_add_prob            = 0.08
 node_delete_prob         = 0.02
 num_hidden               = 0
 num_inputs               = {int(num_inputs)}
@@ -163,16 +163,16 @@ weight_mutate_rate       = 0.45
 weight_replace_rate      = 0.05
 
 [DefaultSpeciesSet]
-compatibility_threshold = 3.0
+compatibility_threshold = 1.2
 
 [DefaultStagnation]
 species_fitness_func = max
-max_stagnation       = 25
-species_elitism      = 2
+max_stagnation       = 40
+species_elitism      = 5
 
 [DefaultReproduction]
-elitism            = 2
-survival_threshold = 0.25
+elitism            = 5
+survival_threshold = 0.40
 min_species_size   = 2
 """
     Path(path).write_text(text)
@@ -262,6 +262,9 @@ class NeatHistoryReporter(neat.reporting.BaseReporter if NEAT_AVAILABLE else obj
         self.top_count = int(top_count)
         self.generation = 0
         self.novelty_archive: List[np.ndarray] = []
+        self.fitness_matrix = None
+        self.fitness_labels = None
+        self.classes: List[str] = []
 
     def start_generation(self, generation: int) -> None:
         self.generation = int(generation)
@@ -273,6 +276,9 @@ class NeatHistoryReporter(neat.reporting.BaseReporter if NEAT_AVAILABLE else obj
         novelties = np.asarray([float(getattr(g, "novelty_", 0.0)) for g in genomes], dtype=float)
         nodes = np.asarray([len(g.nodes) for g in genomes], dtype=float)
         connections = np.asarray([sum(1 for c in g.connections.values() if c.enabled) for g in genomes], dtype=float)
+        inputs_used = np.asarray([
+            len({source for (source, _), connection in g.connections.items() if connection.enabled and source < 0})
+            for g in genomes], dtype=float)
         species_of = {}
         for species_id, specie in species.species.items():
             for key in specie.members:
@@ -284,6 +290,7 @@ class NeatHistoryReporter(neat.reporting.BaseReporter if NEAT_AVAILABLE else obj
             "best_novelty": float(novelties.max()), "species": int(len(species.species)),
             "mean_nodes": float(nodes.mean()), "max_nodes": float(nodes.max()),
             "mean_connections": float(connections.mean()), "max_connections": float(connections.max()),
+            "mean_inputs_used": float(inputs_used.mean()), "max_inputs_used": float(inputs_used.max()),
         })
         if self.generation % 10 == 0 or self.generation < 3:
             ordered = sorted(genomes, key=lambda g: (species_of.get(g.key, -1), -(g.fitness or 0.0)))
@@ -293,6 +300,22 @@ class NeatHistoryReporter(neat.reporting.BaseReporter if NEAT_AVAILABLE else obj
                     "genome_id": int(genome.key), "species": species_of.get(genome.key, -1),
                     "fitness": float(genome.fitness or 0.0), "nodes": len(genome.nodes),
                 })
+        if self.fitness_matrix is not None and self.classes:
+            for genome in sorted(genomes, key=lambda g: -(g.fitness or 0.0))[:10]:
+                predicted = np.argmax(genome_forward(genome, config, self.fitness_matrix), axis=1)
+                behaviour = np.bincount(predicted, minlength=len(self.classes)).astype(float)
+                behaviour = behaviour / max(1.0, behaviour.sum())
+                if self.novelty_archive:
+                    distances = [float(np.linalg.norm(behaviour - archived)) for archived in self.novelty_archive]
+                    genome.novelty_ = float(np.mean(sorted(distances)[:5]))
+                self.novelty_archive.append(behaviour)
+            self.novelty_archive = self.novelty_archive[-200:]
+            self.history[-1]["mean_novelty"] = float(np.mean([
+                float(getattr(g, "novelty_", 0.0)) for g in sorted(genomes, key=lambda g: -(g.fitness or 0.0))[:10]]))
+        # Fitness sharing: divide by sqrt(species size) to protect niches.
+        species_sizes = {species_id: max(1, len(specie.members)) for species_id, specie in species.species.items()}
+        for genome in genomes:
+            genome.fitness = float(genome.fitness or 0.0) / math.sqrt(species_sizes.get(species_of.get(genome.key, -1), 1))
         for genome in sorted(genomes, key=lambda g: -(g.fitness or 0.0))[:5]:
             self.top_genomes[int(genome.key)] = (float(genome.fitness or 0.0), copy.deepcopy(genome))
             behaviour = getattr(genome, "behaviour_", None)
@@ -350,6 +373,8 @@ def plot_neat_history(history: Sequence[Mapping[str, Any]], pedigree_rows: Seque
     _style(axes[0, 1], "Species count", "Generation", "Species")
     axes[1, 0].plot(frame["generation"], frame["mean_nodes"], color="#fb923c", label="mean nodes")
     axes[1, 0].plot(frame["generation"], frame["mean_connections"], color="#f472b6", label="mean connections")
+    if "mean_inputs_used" in frame:
+        axes[1, 0].plot(frame["generation"], frame["mean_inputs_used"], color="#34d399", label="mean inputs used")
     axes[1, 0].legend(); _style(axes[1, 0], "Genome size", "Generation", "Count")
     axes[1, 1].plot(frame["generation"], frame["mean_novelty"], color="#a78bfa", label="mean novelty")
     axes[1, 1].plot(frame["generation"], frame["best_novelty"], color="#facc15", label="best novelty")
@@ -409,3 +434,131 @@ def plot_neat_history(history: Sequence[Mapping[str, Any]], pedigree_rows: Seque
         paths[f"genome_{suffix}"] = path
     plt.close(figure)
     return paths
+
+
+def seed_layered_genome(genome: Any, config: Any, rng: np.random.Generator,
+                        layers: Sequence[int] = (20, 20, 20)) -> Any:
+    """Seed a genome as input -> 20 -> 20 -> 20 -> output, sparse links."""
+    num_inputs = config.genome_config.num_inputs
+    num_outputs = config.genome_config.num_outputs
+    genome.connections.clear()
+    layer_keys: List[List[int]] = []
+    next_key = 1000
+    for width in layers:
+        keys = list(range(next_key, next_key + int(width)))
+        next_key += int(width)
+        layer_keys.append(keys)
+        for key in keys:
+            node = neat.genes.DefaultNodeGene(key)
+            node.init_attributes(config.genome_config)
+            node.bias = float(rng.normal(0, 0.2))
+            node.activation = "tanh"
+            genome.nodes[key] = node
+    innovation = [1]
+
+    def add_connection(source: int, target: int, probability: float, scale: float = 0.5) -> None:
+        if rng.random() > probability or (source, target) in genome.connections:
+            return
+        try:
+            connection = neat.genes.DefaultConnectionGene((source, target))
+        except TypeError:
+            connection = neat.genes.DefaultConnectionGene((source, target), innovation[0])
+        innovation[0] += 1
+        connection.init_attributes(config.genome_config)
+        connection.weight = float(rng.normal(0, scale))
+        connection.enabled = True
+        if hasattr(connection, "innovation"):
+            try:
+                connection.innovation = innovation[0]
+            except Exception:
+                pass
+        genome.connections[(source, target)] = connection
+
+    input_keys = [-index - 1 for index in range(num_inputs)]
+    previous = input_keys
+    for keys in layer_keys:
+        for source in previous:
+            for target in keys:
+                add_connection(source, target, 0.30)
+        previous = keys
+    for source in previous:
+        for target in range(num_outputs):
+            add_connection(source, target, 0.60, scale=0.4)
+    for source in input_keys:
+        for target in range(num_outputs):
+            add_connection(source, target, 0.05, scale=0.3)
+    return genome
+
+
+def seed_layered_population(population: Any, config: Any, seed: int = 42) -> Any:
+    rng = np.random.default_rng(seed)
+    for genome in population.population.values():
+        seed_layered_genome(genome, config, rng)
+    population.species.speciate(config, population.population, population.generation)
+    return population
+
+
+def inject_immigrants(population: Any, config: Any, fraction: float = 0.05,
+                      seed: int = 123) -> int:
+    """Replace worst genomes with fresh layered immigrants."""
+    rng = np.random.default_rng(seed + int(population.generation))
+    genomes = sorted(population.population.values(), key=lambda g: float(g.fitness or 0.0))
+    count = max(1, int(len(genomes) * float(fraction)))
+    for genome in genomes[:count]:
+        immigrant = neat.DefaultGenome(genome.key)
+        immigrant.configure_new(config.genome_config)
+        seed_layered_genome(immigrant, config, rng)
+        population.population[genome.key] = immigrant
+    population.species.speciate(config, population.population, population.generation)
+    return count
+
+
+def polish_genome_gradient(genome: Any, config: Any, matrix: np.ndarray,
+                           labels: np.ndarray, epochs: int = 250,
+                           learning_rate: float = 0.01) -> Tuple[Any, Dict[str, float]]:
+    """Hybrid gradient polish of connection weights and node biases (CPU)."""
+    import torch
+    polished = copy.deepcopy(genome)
+    connections = [c for c in polished.connections.values() if c.enabled]
+    weights = torch.nn.Parameter(torch.tensor([float(c.weight) for c in connections], dtype=torch.float32))
+    node_keys = sorted(polished.nodes)
+    biases = torch.nn.Parameter(torch.tensor([float(polished.nodes[k].bias) for k in node_keys], dtype=torch.float32))
+    bias_index = {key: index for index, key in enumerate(node_keys)}
+    data = torch.tensor(matrix, dtype=torch.float32)
+    truth = torch.tensor(labels, dtype=torch.long)
+    optimiser = torch.optim.Adam([weights, biases], lr=float(learning_rate))
+    num_inputs = config.genome_config.num_inputs
+    num_outputs = config.genome_config.num_outputs
+    incoming: Dict[int, List[Tuple[int, int]]] = {}
+    for index, connection in enumerate(connections):
+        incoming.setdefault(connection.key[1], []).append((connection.key[0], index))
+    ordered: List[int] = []
+    seen = {-index - 1 for index in range(num_inputs)}
+    remaining = [key for key in node_keys if key not in seen]
+    while remaining:
+        progressed = False
+        for key in list(remaining):
+            if all(source in seen or source not in polished.nodes for source, _ in incoming.get(key, [])):
+                ordered.append(key); seen.add(key); remaining.remove(key); progressed = True
+        if not progressed:
+            ordered.extend(remaining); break
+    first_loss = None
+    for epoch in range(int(epochs)):
+        values = {-index - 1: data[:, index] for index in range(num_inputs)}
+        for key in ordered:
+            total = biases[bias_index[key]].expand(data.shape[0])
+            for source, index in incoming.get(key, []):
+                if source in values:
+                    total = total + weights[index] * values[source]
+            activation = str(polished.nodes[key].activation)
+            values[key] = torch.sigmoid(total) if activation == "sigmoid" else torch.relu(total) if activation == "relu" else torch.tanh(total)
+        logits = torch.column_stack([values.get(index, torch.zeros(data.shape[0])) for index in range(num_outputs)])
+        loss = torch.nn.functional.cross_entropy(logits, truth)
+        if first_loss is None:
+            first_loss = float(loss.detach())
+        optimiser.zero_grad(); loss.backward(); optimiser.step()
+    for connection, weight in zip(connections, weights.detach().numpy()):
+        connection.weight = float(weight)
+    for key, bias in zip(node_keys, biases.detach().numpy()):
+        polished.nodes[key].bias = float(bias)
+    return polished, {"first_loss": float(first_loss or 0.0), "final_loss": float(loss.detach())}
