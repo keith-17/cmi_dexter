@@ -459,7 +459,17 @@ def prune_search_space(space: Mapping[str, Any], history_params: Sequence[Mappin
     ranked = np.argsort(-np.asarray(history_scores, dtype=float), kind="stable")[:keep_count]
     best_rows = [history_params[int(index)] for index in ranked]
     pruned: Dict[str, Any] = {}
+    wide_unit_keys = {
+        "estimator__branch_filters", "estimator__branch_units",
+        "estimator__fusion_units", "estimator__dense_units",
+        "estimator__static_units",
+    }
     for key, descriptor in space.items():
+        if key in wide_unit_keys:
+            # Keith: keep branch/fusion/dense/static unit sizes expanded and
+            # wide; pruning must not shrink these genotype ranges.
+            pruned[key] = descriptor
+            continue
         values = [row.get(key) for row in best_rows if key in row]
         choices = getattr(descriptor, "choices", None)
         if choices is not None and values:
