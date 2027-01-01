@@ -292,6 +292,8 @@ def run_genetic_programming(generations: int = 80, population_size: int = 400,
         raise ImportError("deap library unavailable")
     global _GP_PSET
     random.seed(seed); np.random.seed(seed)
+    if pool is not None:
+        pool.close(); pool.join(); pool = mp.Pool(mp.cpu_count())
     pset = gp.PrimitiveSet("MAIN", _GP_FEATURES)
     pset.addPrimitive(np.add, 2); pset.addPrimitive(np.subtract, 2)
     pset.addPrimitive(np.multiply, 2); pset.addPrimitive(_protected_div, 2)
@@ -475,6 +477,8 @@ def run_cma_mlp_head(hidden: int = 128, generations: int = 900, population_size:
                      seed: int = 42) -> Dict[str, Any]:
     global _MLP_HIDDEN
     _MLP_HIDDEN = int(hidden)
+    if pool is not None:
+        pool.close(); pool.join(); pool = mp.Pool(mp.cpu_count())
     dimensions = mlp_parameter_count(_X.shape[1], hidden, len(_CLASSES))
     rng = np.random.default_rng(seed)
     start = rng.normal(0, 0.05, dimensions)
@@ -503,6 +507,8 @@ def run_openai_mlp_head(hidden: int = 128, generations: int = 900, population_si
                         seed: int = 42) -> Dict[str, Any]:
     global _MLP_HIDDEN
     _MLP_HIDDEN = int(hidden)
+    if pool is not None:
+        pool.close(); pool.join(); pool = mp.Pool(mp.cpu_count())
     dimensions = mlp_parameter_count(_X.shape[1], hidden, len(_CLASSES))
     rng = np.random.default_rng(seed)
     theta = rng.normal(0, 0.05, dimensions)
@@ -545,6 +551,8 @@ def run_map_elites_mlp_head(hidden: int = 64, generations: int = 80, batch_size:
                             pool: Optional[Any] = None, seed: int = 42) -> Dict[str, Any]:
     global _MLP_HIDDEN
     _MLP_HIDDEN = int(hidden)
+    if pool is not None:
+        pool.close(); pool.join(); pool = mp.Pool(mp.cpu_count())
     dimensions = mlp_parameter_count(_X.shape[1], hidden, len(_CLASSES))
     rng = np.random.default_rng(seed)
     archive: Dict[Tuple[int, int], Tuple[float, np.ndarray]] = {}
