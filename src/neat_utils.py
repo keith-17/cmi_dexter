@@ -560,3 +560,46 @@ def polish_genome_gradient(genome: Any, config: Any, matrix: np.ndarray,
     for key, bias in zip(node_keys, biases.detach().numpy()):
         polished.nodes[key].bias = float(bias)
     return polished, {"first_loss": float(first_loss or 0.0), "final_loss": float(loss.detach())}
+
+
+def extract_raw_window_features(train_df: pd.DataFrame, max_features: int = 128) -> Tuple[np.ndarray, List[str], pd.DataFrame]:
+    """Raw sequence window features: quarters, derivatives, FFT bands,
+    rolling stats for acc/rotation/thm/tof-sensor channels."""
+    base_cols = [c for c in train_df.columns if c.startswith(("acc_", "rot_", "thm_"))]
+    frame = train_df[["sequence_id"] + base_cols].copy()
+    tof_cols = [c for c in train_df.columns if c.startswith("tof_")]
+    for sensor in range(1, 6):
+        cols = [c for c in tof_cols if c.startswith(f"tof_{sensor}_")]
+        if cols:
+            values = train_df[cols].to_numpy(dtype=np.float32)
+            frame[f"tof{sensor}_mean"] = np.nanmean(values, axis=1)
+            frame[f"tof{sensor}_std"] = np.nanstd(values, axis=1)
+    channels = [c for c in frame.columns if c != "sequence_id"]
+    rows = []
+    sequence_ids = []
+    for sequence_id, group in frame.groupby("sequence_id", sort=False):
+        values = np.nan_to_num(group[channels].to_numpy(dtype=np.float64), nan=0.0)
+        features: List[float] = []
+        quarters = np.array_split(values, 4, axis=0)
+        for quarter in quarters:
+            features.extend(np.mean(quarter, axis=0).tolist())
+            features.extend(np.std(quarter, axis=0).tolist())
+        diffs = np.diff(values, axis=0) if len(values) > 1 else np.zeros_like(values)
+        features.extend(np.mean(np.abs(diffs), axis=0).tolist())
+        features.extend(np.std(diffs, axis=0).tolist())
+        spectrum = np.abs(np.fft.rfft(values - np.mean(values, axis=0), axis=0))
+        bands = np.array_split(spectrum, 3, axis=0)
+        for band in bands:
+            features.extend(np.mean(band, axis=0).tolist())
+        rolling = pd.DataFrame(values).rolling(10, min_periods=1).std().fillna(0).to_numpy()
+        features.extend(np.mean(rolling, axis=0).tolist())
+        features.extend(np.max(rolling, axis=0).tolist())
+        rows.append(features); sequence_ids.append(sequence_id)
+    matrix = np.asarray(rows, dtype=np.float64)
+    names = [f"raw_window_{index}" for index in range(matrix.shape[1])]
+    variances = np.var(matrix, axis=0)
+    keep = np.sort(np.argsort(-variances)[:int(max_features)])
+    meta_cols = [c for c in ["sequence_id", "subject", "gesture", "is_target", "sequence_type"] if c in train_df.columns]
+    meta = train_df[meta_cols].drop_duplicates("sequence_id").set_index("sequence_id")
+    meta = meta.reindex(sequence_ids).reset_index()
+    return matrix[:, keep], [names[i] for i in keep], meta

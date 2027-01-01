@@ -611,3 +611,147 @@ def triple_validate_mlp_top(top: Sequence[Tuple[float, Any]], hidden: int,
                      "triple_fold_mean": float(np.mean(scores)),
                      "triple_fold_std": float(np.std(scores))})
     return pd.DataFrame(rows).sort_values("triple_fold_mean", ascending=False).reset_index(drop=True)
+
+
+_GP_LONG_FEATURES = 64
+_GP_LONG_OUTPUTS = 4
+_GP_LONG_ARCHIVE: List[np.ndarray] = []
+
+
+def _gp_long_pset() -> Any:
+    pset = gp.PrimitiveSet("MAIN", _GP_LONG_FEATURES)
+    pset.addPrimitive(np.add, 2); pset.addPrimitive(np.subtract, 2)
+    pset.addPrimitive(np.multiply, 2); pset.addPrimitive(_protected_div, 2)
+    pset.addPrimitive(np.maximum, 2); pset.addPrimitive(np.minimum, 2)
+    pset.addPrimitive(np.tanh, 1); pset.addPrimitive(np.sin, 1); pset.addPrimitive(np.cos, 1)
+    pset.addPrimitive(np.abs, 1)
+    pset.addEphemeralConstant("rand", _random_constant)
+    return pset
+
+
+def _gp_long_evaluate(formulas: Sequence[str]) -> float:
+    pset = _gp_long_pset()
+    columns = [_X[:, index] for index in range(min(_GP_LONG_FEATURES, _X.shape[1]))]
+    formula_features = []
+    for formula in formulas:
+        individual = gp.PrimitiveTree.from_string(formula, pset)
+        function = gp.compile(individual, pset)
+        output = np.asarray(function(*columns), dtype=float)
+        if output.ndim == 0:
+            output = np.full(len(_Y), float(output))
+        output = np.nan_to_num(output, nan=0.0, posinf=1e6, neginf=-1e6)
+        formula_features.append(np.tanh(output / (np.std(output) + 1e-9)))
+    augmented = np.column_stack([_X[:, :16]] + formula_features)
+    one_hot = np.eye(len(_CLASSES))[_Y]
+    weights = np.linalg.solve(augmented.T @ augmented + 10.0 * np.eye(augmented.shape[1]),
+                              augmented.T @ one_hot)
+    predicted = np.argmax(augmented @ weights, axis=1)
+    non_target = _CLASSES.index("non_bfrb") if "non_bfrb" in _CLASSES else 0
+    metric = competition_metric(_Y, predicted, non_target)
+    behaviour = np.bincount(predicted, minlength=len(_CLASSES)).astype(float)
+    behaviour /= max(1.0, behaviour.sum())
+    if _GP_LONG_ARCHIVE:
+        novelty = float(np.mean(sorted(float(np.linalg.norm(behaviour - a)) for a in _GP_LONG_ARCHIVE)[:5]))
+    else:
+        novelty = float(np.linalg.norm(behaviour - np.full(len(behaviour), 1.0 / len(behaviour))))
+    return float(metric + 0.03 * novelty)
+
+
+def run_gp_long(generations: int = 800, population_size: int = 1600,
+                max_seconds: float = 39600.0, checkpoint_path: Optional[str] = None,
+                pool: Optional[Any] = None, seed: int = 42) -> Dict[str, Any]:
+    """12h-budget multi-output GP: 4 formulas feed an elite-style ridge head."""
+    random.seed(seed); np.random.seed(seed)
+    if pool is not None:
+        pool.close(); pool.join(); pool = mp.Pool(mp.cpu_count())
+    pset = _gp_long_pset()
+    if not hasattr(creator, "GPLongFitnessMax"):
+        creator.create("GPLongFitnessMax", base.Fitness, weights=(1.0,))
+    if not hasattr(creator, "GPLongIndividual"):
+        creator.create("GPLongIndividual", list, fitness=creator.GPLongFitnessMax)
+    toolbox = base.Toolbox()
+    toolbox.register("expr", gp.genHalfAndHalf, pset=pset, min_=2, max_=6)
+    toolbox.register("tree", tools.initIterate, gp.PrimitiveTree, toolbox.expr)
+    toolbox.register("individual", tools.initRepeat, creator.GPLongIndividual, toolbox.tree, n=_GP_LONG_OUTPUTS)
+    toolbox.register("population", tools.initRepeat, list, toolbox.individual)
+    toolbox.register("select", tools.selTournament, tournsize=4)
+    population = toolbox.population(n=int(population_size))
+    history, top = [], []
+    started = time.time()
+    generation = 0
+    while generation < int(generations) and time.time() - started < float(max_seconds):
+        formula_sets = [[str(tree) for tree in individual] for individual in population]
+        scores = list(pool.map(_gp_long_evaluate, formula_sets)) if pool is not None else [_gp_long_evaluate(f) for f in formula_sets]
+        for individual, score in zip(population, scores):
+            individual.fitness.values = (float(score),)
+            _record_top(top, float(score), [str(tree) for tree in individual])
+        sizes = np.asarray([sum(len(tree) for tree in individual) for individual in population], dtype=float)
+        hashes = {hash(tuple(str(tree) for tree in individual)) for individual in population}
+        history.append({"generation": generation, "best": float(np.max(scores)),
+                        "mean": float(np.mean(scores)), "mean_size": float(sizes.mean()),
+                        "max_size": float(sizes.max()), "diversity": float(len(hashes) / len(population)),
+                        "elapsed_seconds": float(time.time() - started)})
+        if generation % 5 == 0:
+            print(f"[GP long gen {generation}] best={np.max(scores):.4f} mean={np.mean(scores):.4f} "
+                  f"mean_size={sizes.mean():.1f} diversity={len(hashes)/len(population):.3f} "
+                  f"elapsed={time.time()-started:.0f}s", flush=True)
+            if checkpoint_path:
+                _save_checkpoint(Path(checkpoint_path), {"history": history, "top": top, "generation": generation})
+        offspring = toolbox.select(population, len(population))
+        offspring = [creator.GPLongIndividual([gp.PrimitiveTree(list(tree)) for tree in individual]) for individual in offspring]
+        for first, second in zip(offspring[::2], offspring[1::2]):
+            if random.random() < 0.7:
+                tree_index = random.randrange(_GP_LONG_OUTPUTS)
+                first[tree_index], second[tree_index] = gp.cxOnePoint(first[tree_index], second[tree_index])
+                del first.fitness.values; del second.fitness.values
+        for individual in offspring:
+            if random.random() < 0.3:
+                tree_index = random.randrange(_GP_LONG_OUTPUTS)
+                individual[tree_index] = gp.mutUniform(individual[tree_index], toolbox.expr, pset)[0]
+                del individual.fitness.values
+            for tree_index in range(_GP_LONG_OUTPUTS):
+                if len(individual[tree_index]) > 120:
+                    individual[tree_index] = gp.PrimitiveTree(list(individual[tree_index])[:120])
+        population = offspring
+        generation += 1
+    if checkpoint_path:
+        _save_checkpoint(Path(checkpoint_path), {"history": history, "top": top, "generation": generation})
+    return {"history": history, "top": top, "archive": None}
+
+
+def _gp_long_outputs(formulas: Sequence[str], matrix: np.ndarray) -> np.ndarray:
+    pset = _gp_long_pset()
+    columns = [matrix[:, index] for index in range(min(_GP_LONG_FEATURES, matrix.shape[1]))]
+    outputs = []
+    for formula in formulas:
+        individual = gp.PrimitiveTree.from_string(formula, pset)
+        function = gp.compile(individual, pset)
+        output = np.asarray(function(*columns), dtype=float)
+        if output.ndim == 0:
+            output = np.full(matrix.shape[0], float(output))
+        output = np.nan_to_num(output, nan=0.0, posinf=1e6, neginf=-1e6)
+        outputs.append(np.tanh(output / (np.std(output) + 1e-9)))
+    return np.column_stack([matrix[:, :16]] + outputs)
+
+
+def triple_validate_gp_long(top: Sequence[Tuple[float, Any]], matrix: np.ndarray,
+                            labels: np.ndarray, groups: np.ndarray,
+                            classes: Sequence[str]) -> pd.DataFrame:
+    folds = list(GroupKFold(n_splits=3).split(matrix, labels, groups))
+    non_target = list(classes).index("non_bfrb") if "non_bfrb" in classes else 0
+    rows = []
+    for rank, (fitness, formulas) in enumerate(top[:20]):
+        scores = []
+        for train_index, test_index in folds:
+            train_augmented = _gp_long_outputs(formulas, matrix[train_index])
+            test_augmented = _gp_long_outputs(formulas, matrix[test_index])
+            one_hot = np.eye(len(classes))[labels[train_index]]
+            weights = np.linalg.solve(train_augmented.T @ train_augmented + 10.0 * np.eye(train_augmented.shape[1]),
+                                      train_augmented.T @ one_hot)
+            predicted = np.argmax(test_augmented @ weights, axis=1)
+            scores.append(competition_metric(labels[test_index], predicted, non_target))
+        rows.append({"rank": rank, "evolution_fitness": float(fitness),
+                     "fold1": scores[0], "fold2": scores[1], "fold3": scores[2],
+                     "triple_fold_mean": float(np.mean(scores)),
+                     "triple_fold_std": float(np.std(scores))})
+    return pd.DataFrame(rows).sort_values("triple_fold_mean", ascending=False).reset_index(drop=True)
