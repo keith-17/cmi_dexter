@@ -711,7 +711,7 @@ def run_gp_long(generations: int = 800, population_size: int = 1600,
                 del individual.fitness.values
             for tree_index in range(_GP_LONG_OUTPUTS):
                 if len(individual[tree_index]) > 120:
-                    individual[tree_index] = gp.PrimitiveTree(list(individual[tree_index])[:120])
+                    individual[tree_index] = toolbox.tree()
         population = offspring
         generation += 1
     if checkpoint_path:
