@@ -112,7 +112,7 @@ def standardise_features(matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np
 
 
 def write_neat_config(path: str, num_inputs: int, num_outputs: int,
-                      pop_size: int = 300) -> str:
+                      pop_size: int = 300, compatibility_threshold: float = 2.6) -> str:
     text = f"""[NEAT]
 fitness_criterion     = max
 fitness_threshold     = 0.95
@@ -163,7 +163,7 @@ weight_mutate_rate       = 0.45
 weight_replace_rate      = 0.05
 
 [DefaultSpeciesSet]
-compatibility_threshold = 2.6
+compatibility_threshold = {float(compatibility_threshold)}
 
 [DefaultStagnation]
 species_fitness_func = max
@@ -487,10 +487,11 @@ def seed_layered_genome(genome: Any, config: Any, rng: np.random.Generator,
     return genome
 
 
-def seed_layered_population(population: Any, config: Any, seed: int = 42) -> Any:
+def seed_layered_population(population: Any, config: Any, seed: int = 42,
+                            layers: Sequence[int] = (20, 20, 20)) -> Any:
     rng = np.random.default_rng(seed)
     for genome in population.population.values():
-        seed_layered_genome(genome, config, rng)
+        seed_layered_genome(genome, config, rng, layers=layers)
     population.species.speciate(config, population.population, population.generation)
     return population
 

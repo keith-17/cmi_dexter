@@ -237,6 +237,7 @@ def _protected_div(left: Any, right: Any) -> Any:
 
 _GP_PSET = None
 _GP_FEATURES = 16
+_GP_FEATURE_HEAD = False
 
 
 def _gp_evaluate(individual: Any) -> float:
@@ -246,6 +247,14 @@ def _gp_evaluate(individual: Any) -> float:
     if output.ndim == 0:
         output = np.full(len(_Y), float(output))
     output = np.nan_to_num(output, nan=0.0, posinf=1e6, neginf=-1e6)
+    if _GP_FEATURE_HEAD:
+        augmented = np.column_stack([_X[:, :_GP_FEATURES], np.tanh(output / (np.std(output) + 1e-9))])
+        one_hot = np.eye(len(_CLASSES))[_Y]
+        weights = np.linalg.solve(augmented.T @ augmented + 10.0 * np.eye(augmented.shape[1]),
+                                  augmented.T @ one_hot)
+        predicted = np.argmax(augmented @ weights, axis=1)
+        non_target = _CLASSES.index("non_bfrb") if "non_bfrb" in _CLASSES else 0
+        return competition_metric(_Y, predicted, non_target)
     # Quantile-bin the scalar formula output into classes by label frequency.
     order = np.argsort(output, kind="stable")
     predicted = np.empty(len(_Y), dtype=int)
@@ -269,6 +278,11 @@ def _gp_evaluate_string(formula: str) -> float:
         _GP_PSET = pset
     individual = gp.PrimitiveTree.from_string(formula, _GP_PSET)
     return _gp_evaluate(individual)
+
+
+def set_gp_feature_head(enabled: bool = True) -> None:
+    global _GP_FEATURE_HEAD
+    _GP_FEATURE_HEAD = bool(enabled)
 
 
 def run_genetic_programming(generations: int = 80, population_size: int = 400,
@@ -421,3 +435,171 @@ def plot_strategy_result(strategy_name: str, result: Mapping[str, Any],
             figure.savefig(path, facecolor=BACKGROUND); paths[f"formula_{suffix}"] = path
         plt.close(figure)
     return paths
+
+
+_MLP_HIDDEN = 128
+
+
+def mlp_parameter_count(input_dim: int, hidden: int, classes: int) -> int:
+    return input_dim * hidden + hidden + hidden * classes + classes
+
+
+def evaluate_mlp_vector(vector: np.ndarray, matrix: Optional[np.ndarray] = None,
+                        labels: Optional[np.ndarray] = None, hidden: int = 128) -> float:
+    data = _X if matrix is None else matrix
+    truth = _Y if labels is None else labels
+    input_dim = data.shape[1]; class_count = len(_CLASSES)
+    offset = 0
+    first = np.asarray(vector[offset:offset + input_dim * hidden]).reshape(input_dim, hidden); offset += input_dim * hidden
+    first_bias = np.asarray(vector[offset:offset + hidden]); offset += hidden
+    second = np.asarray(vector[offset:offset + hidden * class_count]).reshape(hidden, class_count); offset += hidden * class_count
+    second_bias = np.asarray(vector[offset:offset + class_count])
+    activations = np.tanh(data @ first + first_bias)
+    predicted = np.argmax(activations @ second + second_bias, axis=1)
+    non_target = _CLASSES.index("non_bfrb") if "non_bfrb" in _CLASSES else 0
+    return competition_metric(truth, predicted, non_target)
+
+
+def _evaluate_mlp_one(vector: np.ndarray) -> float:
+    return evaluate_mlp_vector(vector, hidden=_MLP_HIDDEN)
+
+
+def evaluate_mlp_batch(vectors: Sequence[np.ndarray], pool: Optional[Any] = None) -> np.ndarray:
+    if pool is not None:
+        return np.asarray(pool.map(_evaluate_mlp_one, [np.asarray(v) for v in vectors]), dtype=float)
+    return np.asarray([_evaluate_mlp_one(v) for v in vectors], dtype=float)
+
+
+def run_cma_mlp_head(hidden: int = 128, generations: int = 900, population_size: int = 128,
+                     checkpoint_path: Optional[str] = None, pool: Optional[Any] = None,
+                     seed: int = 42) -> Dict[str, Any]:
+    global _MLP_HIDDEN
+    _MLP_HIDDEN = int(hidden)
+    dimensions = mlp_parameter_count(_X.shape[1], hidden, len(_CLASSES))
+    rng = np.random.default_rng(seed)
+    start = rng.normal(0, 0.05, dimensions)
+    options = {"popsize": int(population_size), "seed": int(seed), "verbose": -9,
+               "maxiter": int(generations), "CMA_diagonal": True}
+    strategy = cma.CMAEvolutionStrategy(start, 0.15, options)
+    history, top = [], []
+    for generation in range(int(generations)):
+        candidates = strategy.ask()
+        scores = evaluate_mlp_batch(candidates, pool)
+        strategy.tell(candidates, -scores)
+        for score, candidate in zip(scores, candidates):
+            _record_top(top, float(score), np.asarray(candidate))
+        history.append({"generation": generation, "best": float(scores.max()),
+                        "mean": float(scores.mean()), "sigma": float(strategy.sigma),
+                        "diversity": float(np.std(scores))})
+        if generation % 25 == 0:
+            print(f"[CMA-ES MLP head gen {generation}] best={scores.max():.4f} mean={scores.mean():.4f}", flush=True)
+            if checkpoint_path:
+                _save_checkpoint(Path(checkpoint_path), {"history": history, "top": top, "generation": generation})
+    return {"history": history, "top": top, "archive": None}
+
+
+def run_openai_mlp_head(hidden: int = 128, generations: int = 900, population_size: int = 256,
+                        checkpoint_path: Optional[str] = None, pool: Optional[Any] = None,
+                        seed: int = 42) -> Dict[str, Any]:
+    global _MLP_HIDDEN
+    _MLP_HIDDEN = int(hidden)
+    dimensions = mlp_parameter_count(_X.shape[1], hidden, len(_CLASSES))
+    rng = np.random.default_rng(seed)
+    theta = rng.normal(0, 0.05, dimensions)
+    first_moment = np.zeros(dimensions); second_moment = np.zeros(dimensions)
+    history, top = [], []
+    half = int(population_size) // 2; sigma = 0.03; learning_rate = 0.03
+    for generation in range(int(generations)):
+        perturbations = rng.normal(0, 1, (half, dimensions))
+        candidates = []
+        for perturbation in perturbations:
+            candidates.append(theta + sigma * perturbation)
+            candidates.append(theta - sigma * perturbation)
+        scores = evaluate_mlp_batch(candidates, pool)
+        centred = scores - scores.mean()
+        gradient = np.zeros(dimensions)
+        for index, perturbation in enumerate(perturbations):
+            gradient += (centred[2 * index] - centred[2 * index + 1]) * perturbation
+        gradient /= (2 * half * sigma)
+        first_moment = 0.9 * first_moment + 0.1 * gradient
+        second_moment = 0.999 * second_moment + 0.001 * gradient ** 2
+        step = generation + 1
+        theta = theta + learning_rate * (first_moment / (1 - 0.9 ** step)) / (
+            np.sqrt(second_moment / (1 - 0.999 ** step)) + 1e-8)
+        centre = evaluate_mlp_vector(theta, hidden=hidden)
+        _record_top(top, centre, theta.copy())
+        history.append({"generation": generation, "best": float(scores.max()),
+                        "mean": float(scores.mean()), "centre": float(centre),
+                        "perturbation_norm": float(np.mean(np.linalg.norm(perturbations, axis=1))),
+                        "gradient_norm": float(np.linalg.norm(gradient)),
+                        "diversity": float(np.std(scores))})
+        if generation % 25 == 0:
+            print(f"[OpenAI-ES MLP head gen {generation}] best={scores.max():.4f} mean={scores.mean():.4f} centre={centre:.4f}", flush=True)
+            if checkpoint_path:
+                _save_checkpoint(Path(checkpoint_path), {"history": history, "top": top, "theta": theta, "generation": generation})
+    return {"history": history, "top": top, "archive": None}
+
+
+def run_map_elites_mlp_head(hidden: int = 64, generations: int = 80, batch_size: int = 256,
+                            grid_size: int = 20, checkpoint_path: Optional[str] = None,
+                            pool: Optional[Any] = None, seed: int = 42) -> Dict[str, Any]:
+    global _MLP_HIDDEN
+    _MLP_HIDDEN = int(hidden)
+    dimensions = mlp_parameter_count(_X.shape[1], hidden, len(_CLASSES))
+    rng = np.random.default_rng(seed)
+    archive: Dict[Tuple[int, int], Tuple[float, np.ndarray]] = {}
+    history, top = [], []
+    for generation in range(int(generations)):
+        candidates = []
+        for _ in range(int(batch_size)):
+            if archive and rng.random() < 0.9:
+                parent = list(archive.values())[int(rng.integers(len(archive)))][1]
+                child = parent + rng.normal(0, 0.05, dimensions) * (rng.random(dimensions) < 0.2)
+            else:
+                child = rng.normal(0, 0.15, dimensions)
+            candidates.append(child)
+        scores = evaluate_mlp_batch(candidates, pool)
+        for score, candidate in zip(scores, candidates):
+            # Behaviour: non-target rate and confidence from MLP logits.
+            input_dim = _X.shape[1]; class_count = len(_CLASSES); offset = 0
+            first = candidate[offset:offset + input_dim * hidden].reshape(input_dim, hidden); offset += input_dim * hidden
+            first_bias = candidate[offset:offset + hidden]; offset += hidden
+            second = candidate[offset:offset + hidden * class_count].reshape(hidden, class_count); offset += hidden * class_count
+            logits = np.tanh(_X @ first + first_bias) @ second + candidate[offset:offset + class_count]
+            predicted = np.argmax(logits, axis=1)
+            non_target = _CLASSES.index("non_bfrb") if "non_bfrb" in _CLASSES else 0
+            behaviour = (float(np.mean(predicted == non_target)),
+                         float(np.mean(np.max(logits, axis=1) - np.mean(logits, axis=1))))
+            cell = (min(grid_size - 1, int(behaviour[0] * grid_size)),
+                    min(grid_size - 1, int(min(1.0, behaviour[1] / 5.0) * grid_size)))
+            if cell not in archive or score > archive[cell][0]:
+                archive[cell] = (float(score), np.asarray(candidate))
+            _record_top(top, float(score), np.asarray(candidate))
+        archive_scores = np.asarray([value[0] for value in archive.values()])
+        history.append({"generation": generation, "best": float(archive_scores.max()),
+                        "mean": float(archive_scores.mean()), "archive_cells": int(len(archive)),
+                        "coverage": float(len(archive) / (grid_size * grid_size)),
+                        "qd_score": float(archive_scores.sum()), "diversity": float(np.std(archive_scores))})
+        if generation % 5 == 0:
+            print(f"[MAP-Elites MLP heads gen {generation}] best={archive_scores.max():.4f} cells={len(archive)}", flush=True)
+            if checkpoint_path:
+                _save_checkpoint(Path(checkpoint_path), {"history": history, "top": top, "archive": archive, "generation": generation})
+    grid = np.full((grid_size, grid_size), np.nan)
+    for (row, column), (score, _) in archive.items():
+        grid[row, column] = score
+    return {"history": history, "top": top, "archive": grid}
+
+
+def triple_validate_mlp_top(top: Sequence[Tuple[float, Any]], hidden: int,
+                            matrix: np.ndarray, labels: np.ndarray, groups: np.ndarray,
+                            classes: Sequence[str]) -> pd.DataFrame:
+    folds = list(GroupKFold(n_splits=3).split(matrix, labels, groups))
+    rows = []
+    for rank, (fitness, candidate) in enumerate(top[:20]):
+        scores = [evaluate_mlp_vector(np.asarray(candidate), matrix[test], labels[test], hidden=hidden)
+                  for _, test in folds]
+        rows.append({"rank": rank, "evolution_fitness": float(fitness),
+                     "fold1": scores[0], "fold2": scores[1], "fold3": scores[2],
+                     "triple_fold_mean": float(np.mean(scores)),
+                     "triple_fold_std": float(np.std(scores))})
+    return pd.DataFrame(rows).sort_values("triple_fold_mean", ascending=False).reset_index(drop=True)
