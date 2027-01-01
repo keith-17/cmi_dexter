@@ -17,6 +17,25 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+try:
+    import networkx as nx
+    NETWORKX_AVAILABLE = True
+except ImportError:
+    nx = None
+    NETWORKX_AVAILABLE = False
+try:
+    import seaborn as sns
+    SEABORN_AVAILABLE = True
+except ImportError:
+    sns = None
+    SEABORN_AVAILABLE = False
+try:
+    import plotly.graph_objects as go
+    PLOTLY_AVAILABLE = True
+except ImportError:
+    go = None
+    PLOTLY_AVAILABLE = False
+
 
 BACKGROUND_COLOUR = "#111827"
 TEXT_COLOUR = "#e6edf3"
@@ -428,6 +447,19 @@ def plot_evolution_pedigree(records: Sequence[Mapping[str, Any]], output_stem: U
     figure, axis = plt.subplots(figsize=(max(10, len(generations) * 1.7), max(7, max_position * 0.55)))
     figure.patch.set_facecolor(BACKGROUND_COLOUR)
     by_generation_position = {(int(r["group"]), int(r["position"])): r for r in records}
+    pedigree_graph = nx.DiGraph() if NETWORKX_AVAILABLE else None
+    pedigree_positions = {}
+    if pedigree_graph is not None:
+        for record in records:
+            node = (int(record["group"]), int(record["position"]))
+            pedigree_graph.add_node(node, architecture=str(record["architecture"]), score=float(record["score"]))
+            pedigree_positions[node] = node
+        for record in records:
+            for candidate in records:
+                if int(candidate["group"]) == int(record["group"]) + 1 and candidate["params"] == record["params"]:
+                    pedigree_graph.add_edge((int(record["group"]), int(record["position"])),
+                                            (int(candidate["group"]), int(candidate["position"])))
+                    break
     for record in records:
         generation = int(record["group"])
         position = int(record["position"])
@@ -439,14 +471,16 @@ def plot_evolution_pedigree(records: Sequence[Mapping[str, Any]], output_stem: U
                      edgecolors=TEXT_COLOUR if record["cached"] else "none", linewidths=1.6, zorder=3)
         axis.text(generation, position, f"{float(record['score']):.3f}", ha="center", va="center",
                   fontsize=7, color="#111827", weight="bold", zorder=4)
-        next_record = by_generation_position.get((generation + 1, position))
-        # Exact clones anywhere in next generation, not only same position.
-        for candidate in records:
-            if int(candidate["group"]) == generation + 1 and candidate["params"] == record["params"]:
-                axis.annotate("", xy=(generation + 1, int(candidate["position"])),
-                              xytext=(generation, position),
-                              arrowprops={"arrowstyle": "->", "color": TEXT_COLOUR, "alpha": 0.65})
-                break
+        if pedigree_graph is None:
+            for candidate in records:
+                if int(candidate["group"]) == generation + 1 and candidate["params"] == record["params"]:
+                    axis.annotate("", xy=(generation + 1, int(candidate["position"])),
+                                  xytext=(generation, position),
+                                  arrowprops={"arrowstyle": "->", "color": TEXT_COLOUR, "alpha": 0.65})
+                    break
+    if pedigree_graph is not None and pedigree_graph.number_of_edges():
+        nx.draw_networkx_edges(pedigree_graph, pedigree_positions, ax=axis,
+                               edge_color=TEXT_COLOUR, alpha=0.65, arrows=True)
     axis.set_xticks(generations)
     axis.set_xlabel("Generation")
     axis.set_yticks(range(1, max_position + 1))
@@ -537,9 +571,14 @@ def plot_evolution_pareto_times(records: Sequence[Mapping[str, Any]], output_ste
     usable = [r for r in records if not r["failed"] and np.isfinite(float(r.get("time_seconds", np.nan)))]
     figure, axes = plt.subplots(1, 3, figsize=(17, 6))
     figure.patch.set_facecolor(BACKGROUND_COLOUR)
-    for record in usable:
-        axes[0].scatter(float(record["time_seconds"]) / 60.0, float(record["score"]),
-                        color=_architecture_colour(str(record["architecture"])), s=55, alpha=0.85)
+    if SEABORN_AVAILABLE and usable:
+        sns.scatterplot(x=[float(r["time_seconds"]) / 60.0 for r in usable],
+                        y=[float(r["score"]) for r in usable],
+                        hue=[str(r["architecture"]) for r in usable], ax=axes[0], s=55, alpha=0.85)
+    else:
+        for record in usable:
+            axes[0].scatter(float(record["time_seconds"]) / 60.0, float(record["score"]),
+                            color=_architecture_colour(str(record["architecture"])), s=55, alpha=0.85)
     pareto = [usable[index] for index in _pareto_record_indices(usable)] if usable else []
     pareto = sorted(pareto, key=lambda r: float(r["time_seconds"]))
     if pareto:
@@ -550,7 +589,10 @@ def plot_evolution_pareto_times(records: Sequence[Mapping[str, Any]], output_ste
     axes[0].set_xlabel("Candidate minutes"); axes[0].set_ylabel("Score")
     generations = sorted(set(int(r["group"]) for r in usable))
     time_groups = [[float(r["time_seconds"]) / 60.0 for r in usable if int(r["group"]) == g] for g in generations]
-    if time_groups:
+    if time_groups and SEABORN_AVAILABLE:
+        sns.boxplot(data=time_groups, ax=axes[1])
+        axes[1].set_xticklabels(generations)
+    elif time_groups:
         axes[1].boxplot(time_groups, labels=generations)
     axes[1].set_title("Candidate times by generation", color=TEXT_COLOUR)
     axes[1].set_xlabel("Generation"); axes[1].set_ylabel("Minutes")
@@ -571,8 +613,22 @@ def plot_evolution_visualisations(records: Sequence[Mapping[str, Any]],
     if not records:
         raise ValueError("No candidate records to plot")
     directory = Path(output_directory)
+    pedigree_paths = plot_evolution_pedigree(records, directory / "evolution_pedigree")
+    if PLOTLY_AVAILABLE:
+        figure = go.Figure(data=[go.Scatter(
+            x=[int(r["group"]) for r in records],
+            y=[int(r["position"]) for r in records],
+            mode="markers+text",
+            text=[f"{r['architecture']} {float(r['score']):.3f}" for r in records],
+            marker={"size": 18, "color": [_architecture_colour(str(r["architecture"])) for r in records]},
+        )])
+        figure.update_layout(title="Evolution pedigree", xaxis_title="Generation",
+                             yaxis_title="Individual", template="plotly_dark")
+        html_path = directory / "evolution_pedigree_interactive.html"
+        figure.write_html(str(html_path))
+        pedigree_paths["html"] = html_path
     return {
-        "pedigree": plot_evolution_pedigree(records, directory / "evolution_pedigree"),
+        "pedigree": pedigree_paths,
         "diversity_takeover": plot_evolution_diversity_takeover(records, directory / "evolution_diversity_takeover"),
         "pareto_times": plot_evolution_pareto_times(records, directory / "evolution_pareto_times"),
     }

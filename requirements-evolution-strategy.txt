@@ -1,0 +1,9 @@
+# Add these to Kaggle Dependency Manager input requirements for the strategy kernel.
+# Existing package-manager kernel sources are preserved in kernel-metadata.json.
+deap
+pymoo
+cma
+matplotlib
+seaborn
+plotly
+networkx

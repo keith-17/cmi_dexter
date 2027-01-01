@@ -40,6 +40,27 @@ from sklearn.preprocessing import LabelEncoder
 import torch
 from torch import nn
 
+try:
+    from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
+    PYMOO_AVAILABLE = True
+except ImportError:
+    NonDominatedSorting = None
+    PYMOO_AVAILABLE = False
+try:
+    from deap import base as deap_base
+    from deap import creator as deap_creator
+    from deap import tools as deap_tools
+    DEAP_AVAILABLE = True
+except ImportError:
+    deap_base = deap_creator = deap_tools = None
+    DEAP_AVAILABLE = False
+try:
+    import cma
+    CMA_AVAILABLE = True
+except ImportError:
+    cma = None
+    CMA_AVAILABLE = False
+
 # ---------------------------------------------------------------------------
 # Speed layer (23 Dec 2026, Keith points 1,2,3,5,6,9,10,16,22 only)
 # 2/9: FP16 AMP on CUDA + cudnn autotune. Guarded: CPU/no-CUDA = plain FP32.
@@ -6994,6 +7015,18 @@ def nsga2_ranks(scores: Sequence[float], times: Sequence[float],
                 variances: Sequence[float]) -> List[int]:
     """NSGA-II non-dominated ranks: maximise score, minimise time/variance."""
     count = len(scores)
+    if PYMOO_AVAILABLE and count:
+        objectives = np.column_stack([
+            -np.asarray(scores, dtype=float),
+            np.asarray(times, dtype=float),
+            np.asarray(variances, dtype=float),
+        ])
+        fronts = NonDominatedSorting().do(objectives, only_non_dominated_front=False)
+        pymoo_ranks = [0] * count
+        for rank, front in enumerate(fronts):
+            for index in front:
+                pymoo_ranks[int(index)] = int(rank)
+        return pymoo_ranks
     ranks = [0] * count
     remaining = list(range(count))
     rank = 0
@@ -7020,6 +7053,25 @@ def nsga2_ranks(scores: Sequence[float], times: Sequence[float],
         remaining = [index for index in remaining if index not in front]
         rank += 1
     return ranks
+
+
+
+def deap_nsga2_indices(scores: Sequence[float], times: Sequence[float],
+                       variances: Sequence[float], count: int) -> Optional[List[int]]:
+    """DEAP selNSGA2 ordering (score maximise, time/variance minimise), or None."""
+    if not DEAP_AVAILABLE or not len(scores):
+        return None
+    if not hasattr(deap_creator, "CMIFitnessMulti"):
+        deap_creator.create("CMIFitnessMulti", deap_base.Fitness, weights=(1.0, -1.0, -1.0))
+    if not hasattr(deap_creator, "CMIIndividual"):
+        deap_creator.create("CMIIndividual", list, fitness=deap_creator.CMIFitnessMulti)
+    individuals = []
+    for index in range(len(scores)):
+        individual = deap_creator.CMIIndividual([index])
+        individual.fitness.values = (float(scores[index]), float(times[index]), float(variances[index]))
+        individuals.append(individual)
+    selected = deap_tools.selNSGA2(individuals, k=min(int(count), len(individuals)))
+    return [int(individual[0]) for individual in selected]
 
 
 def architecture_name_from_params(params: Mapping[str, Any]) -> str:
@@ -7479,6 +7531,10 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                                else [0] * len(population))
             ranked_indices = sorted(range(len(population)),
                                     key=lambda index: (objective_ranks[index], -float(fitness[index])))
+            if strategy_enabled and getattr(self, "nsga2_enabled", False):
+                deap_order = deap_nsga2_indices(fitness, current_times, current_variances, len(population))
+                if deap_order:
+                    ranked_indices = deap_order + [index for index in ranked_indices if index not in deap_order]
             if strategy_enabled and population:
                 # Speciation: retain the best individual of each architecture.
                 retained_indices: List[int] = []
