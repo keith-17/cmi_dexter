@@ -459,10 +459,7 @@ def seed_layered_genome(genome: Any, config: Any, rng: np.random.Generator,
     def add_connection(source: int, target: int, probability: float, scale: float = 0.5) -> None:
         if rng.random() > probability or (source, target) in genome.connections:
             return
-        try:
-            connection = neat.genes.DefaultConnectionGene((source, target))
-        except TypeError:
-            connection = neat.genes.DefaultConnectionGene((source, target), innovation[0])
+        connection = neat.genes.DefaultConnectionGene((source, target), innovation[0])
         innovation[0] += 1
         connection.init_attributes(config.genome_config)
         connection.weight = float(rng.normal(0, scale))

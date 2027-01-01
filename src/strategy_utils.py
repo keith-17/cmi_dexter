@@ -223,6 +223,14 @@ def run_map_elites(dimensions: int, generations: int = 80, batch_size: int = 256
     return {"history": history, "top": top, "archive": grid}
 
 
+def _random_constant() -> float:
+    return random.uniform(-1, 1)
+
+
+def _zero_constant() -> float:
+    return 0.0
+
+
 def _protected_div(left: Any, right: Any) -> Any:
     return np.where(np.abs(right) > 1e-6, left / np.where(np.abs(right) > 1e-6, right, 1.0), 0.0)
 
@@ -261,7 +269,7 @@ def run_genetic_programming(generations: int = 80, population_size: int = 400,
     pset.addPrimitive(np.add, 2); pset.addPrimitive(np.subtract, 2)
     pset.addPrimitive(np.multiply, 2); pset.addPrimitive(_protected_div, 2)
     pset.addPrimitive(np.tanh, 1); pset.addPrimitive(np.sin, 1); pset.addPrimitive(np.cos, 1)
-    pset.addEphemeralConstant("rand", lambda: random.uniform(-1, 1))
+    pset.addEphemeralConstant("rand", _random_constant)
     _GP_PSET = pset
     if not hasattr(creator, "StrategyFitnessMax"):
         creator.create("StrategyFitnessMax", base.Fitness, weights=(1.0,))
@@ -322,7 +330,7 @@ def triple_validate_top(top: Sequence[Tuple[float, Any]], strategy_name: str,
                 run_pset.addPrimitive(np.add, 2); run_pset.addPrimitive(np.subtract, 2)
                 run_pset.addPrimitive(np.multiply, 2); run_pset.addPrimitive(_protected_div, 2)
                 run_pset.addPrimitive(np.tanh, 1); run_pset.addPrimitive(np.sin, 1); run_pset.addPrimitive(np.cos, 1)
-                run_pset.addEphemeralConstant("rand", lambda: 0.0)
+                run_pset.addEphemeralConstant("rand", _zero_constant)
                 global _GP_PSET
                 _GP_PSET = run_pset
                 individual = gp.PrimitiveTree.from_string(str(candidate), run_pset)
