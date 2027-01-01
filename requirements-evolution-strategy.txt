@@ -8,3 +8,5 @@ seaborn
 plotly
 networkx
 neat-python
+gplearn
+pyribs
