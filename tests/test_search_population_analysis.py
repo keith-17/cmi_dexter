@@ -100,3 +100,17 @@ def test_notebooks_wire_population_analysis():
         assert "plot_search_population_analysis" in source
         assert "elite_reevaluation_results_" in source
         assert "population_analysis.png" in source
+
+
+def test_evolution_visualisations_write_png_and_pdf(tmp_path):
+    from src.search_analysis_utils import plot_evolution_visualisations
+
+    results = evolution_results()
+    results["mean_fit_time"] = np.array([100.0, 200.0, 150.0, 150.0, 300.0])
+    results["std_test_score"] = np.array([0.01, 0.0, 0.02, 0.02, 0.03])
+    records = collect_search_candidate_records(results, "evo")
+    paths = plot_evolution_visualisations(records, tmp_path)
+    assert set(paths) == {"pedigree", "diversity_takeover", "pareto_times"}
+    for figure_paths in paths.values():
+        assert figure_paths["png"].stat().st_size > 0
+        assert figure_paths["pdf"].stat().st_size > 0

@@ -102,6 +102,9 @@ def collect_search_candidate_records(
             _sequence_value(results.get("candidate_fit_stopped"), index, False)
         )
         failed = not np.isfinite(score) or score <= float(error_score)
+        metadata = _sequence_value(results.get("candidate_metadata"), index, {}) or {}
+        time_value = _sequence_value(results.get("mean_fit_time"), index, np.nan)
+        std_value = _sequence_value(results.get("std_test_score"), index, np.nan)
         records.append(
             {
                 "candidate_index": index,
@@ -116,6 +119,9 @@ def collect_search_candidate_records(
                 "extraction_stopped": extraction_stopped,
                 "fit_stopped": fit_stopped,
                 "failure_reason": _failure_reason(failed, extraction_stopped, fit_stopped),
+                "time_seconds": float(time_value) if time_value is not None else float("nan"),
+                "score_std": float(std_value) if std_value is not None else float("nan"),
+                "fidelity": str(metadata.get("fidelity", "full")) if isinstance(metadata, Mapping) else "full",
             }
         )
     return records
@@ -384,3 +390,189 @@ def plot_search_population_analysis(
     figure.savefig(output_path, dpi=180, facecolor=figure.get_facecolor())
     plt.close(figure)
     return output_path
+
+ARCHITECTURE_COLOURS = {
+    "coord_temp_cnn_mhsa": "#f72585",
+    "modernbert_seq": "#4cc9f0",
+    "Conv1d": "#ffd166",
+    "bigru_attention": "#06d6a0",
+    "se_resnet_bigru": "#80ed99",
+    "transformer_gru": "#b388ff",
+    "unknown": "#9ca3af",
+}
+
+
+def _architecture_colour(architecture: str) -> str:
+    """Return a stable architecture colour."""
+    return ARCHITECTURE_COLOURS.get(str(architecture), "#f97316")
+
+
+def _save_figure_png_pdf(figure: Any, output_stem: Path) -> Dict[str, Path]:
+    """Save one figure as PNG and PDF on the dark background."""
+    output_stem.parent.mkdir(parents=True, exist_ok=True)
+    paths = {"png": output_stem.with_suffix(".png"), "pdf": output_stem.with_suffix(".pdf")}
+    figure.savefig(paths["png"], dpi=180, facecolor=figure.get_facecolor())
+    figure.savefig(paths["pdf"], facecolor=figure.get_facecolor())
+    plt.close(figure)
+    return paths
+
+
+def plot_evolution_pedigree(records: Sequence[Mapping[str, Any]], output_stem: Union[str, Path]) -> Dict[str, Path]:
+    """Pedigree: generations across, individuals down, architecture colours, scores.
+
+    Arrows are exact parameter clones carried into the next generation only;
+    crossover/mutation parent IDs are not recorded, so none are fabricated.
+    """
+    generations = sorted(set(int(record["group"]) for record in records))
+    max_position = max(int(record["position"]) for record in records)
+    figure, axis = plt.subplots(figsize=(max(10, len(generations) * 1.7), max(7, max_position * 0.55)))
+    figure.patch.set_facecolor(BACKGROUND_COLOUR)
+    by_generation_position = {(int(r["group"]), int(r["position"])): r for r in records}
+    for record in records:
+        generation = int(record["group"])
+        position = int(record["position"])
+        colour = _architecture_colour(str(record["architecture"]))
+        if record["failed"]:
+            axis.scatter(generation, position, s=650, marker="x", color=FAILED_COLOUR, linewidths=2)
+            continue
+        axis.scatter(generation, position, s=760, color=colour,
+                     edgecolors=TEXT_COLOUR if record["cached"] else "none", linewidths=1.6, zorder=3)
+        axis.text(generation, position, f"{float(record['score']):.3f}", ha="center", va="center",
+                  fontsize=7, color="#111827", weight="bold", zorder=4)
+        next_record = by_generation_position.get((generation + 1, position))
+        # Exact clones anywhere in next generation, not only same position.
+        for candidate in records:
+            if int(candidate["group"]) == generation + 1 and candidate["params"] == record["params"]:
+                axis.annotate("", xy=(generation + 1, int(candidate["position"])),
+                              xytext=(generation, position),
+                              arrowprops={"arrowstyle": "->", "color": TEXT_COLOUR, "alpha": 0.65})
+                break
+    axis.set_xticks(generations)
+    axis.set_xlabel("Generation")
+    axis.set_yticks(range(1, max_position + 1))
+    axis.invert_yaxis()
+    axis.set_ylabel("Individual in generation")
+    axis.set_title("Evolution pedigree: architecture colour, score in node, arrows exact clones", color=TEXT_COLOUR)
+    handles = [plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=colour,
+                          markersize=10, label=name)
+               for name, colour in ARCHITECTURE_COLOURS.items()
+               if any(str(r["architecture"]) == name for r in records)]
+    if handles:
+        axis.legend(handles=handles, title="Architecture", facecolor="#161b22",
+                    edgecolor="#30363d", labelcolor=TEXT_COLOUR, loc="best")
+    _style_axis(axis)
+    figure.tight_layout()
+    return _save_figure_png_pdf(figure, Path(output_stem))
+
+
+def plot_evolution_diversity_takeover(records: Sequence[Mapping[str, Any]], output_stem: Union[str, Path]) -> Dict[str, Path]:
+    """Architecture share, diversity entropy, and best/mean by generation."""
+    generations = sorted(set(int(record["group"]) for record in records))
+    architectures = sorted(set(str(record["architecture"]) for record in records))
+    shares = {name: [] for name in architectures}
+    entropy = []
+    best_scores = []
+    mean_scores = []
+    for generation in generations:
+        generation_records = [r for r in records if int(r["group"]) == generation]
+        total = max(1, len(generation_records))
+        probabilities = []
+        for name in architectures:
+            share = sum(1 for r in generation_records if str(r["architecture"]) == name) / total
+            shares[name].append(share)
+            if share > 0:
+                probabilities.append(share)
+        entropy.append(float(-sum(p * np.log(p) for p in probabilities)))
+        scored = [float(r["score"]) for r in generation_records if not r["failed"]]
+        best_scores.append(max(scored) if scored else np.nan)
+        mean_scores.append(float(np.mean(scored)) if scored else np.nan)
+    figure, axes = plt.subplots(1, 3, figsize=(17, 6))
+    figure.patch.set_facecolor(BACKGROUND_COLOUR)
+    bottom = np.zeros(len(generations))
+    for name in architectures:
+        values = np.asarray(shares[name], dtype=float)
+        axes[0].bar(generations, values, bottom=bottom, color=_architecture_colour(name), label=name)
+        bottom += values
+    axes[0].set_title("Architecture takeover share", color=TEXT_COLOUR)
+    axes[0].set_xlabel("Generation"); axes[0].set_ylabel("Population share")
+    axes[0].legend(facecolor="#161b22", edgecolor="#30363d", labelcolor=TEXT_COLOUR, fontsize=8)
+    axes[1].plot(generations, entropy, marker="o", color=SCORED_COLOUR)
+    axes[1].set_title("Architecture diversity entropy", color=TEXT_COLOUR)
+    axes[1].set_xlabel("Generation"); axes[1].set_ylabel("Entropy")
+    axes[2].plot(generations, best_scores, marker="o", color=BEST_COLOUR, label="best")
+    axes[2].plot(generations, mean_scores, marker="o", color=SCORED_COLOUR, label="mean")
+    axes[2].set_title("Best and mean score", color=TEXT_COLOUR)
+    axes[2].set_xlabel("Generation"); axes[2].set_ylabel("Score")
+    axes[2].legend(facecolor="#161b22", edgecolor="#30363d", labelcolor=TEXT_COLOUR)
+    for axis in axes:
+        _style_axis(axis)
+    figure.tight_layout()
+    return _save_figure_png_pdf(figure, Path(output_stem))
+
+
+def _pareto_record_indices(records: Sequence[Mapping[str, Any]]) -> List[int]:
+    """Non-dominated indices: maximise score, minimise time and score std."""
+    indices = []
+    for index, record in enumerate(records):
+        dominated = False
+        for other_index, other in enumerate(records):
+            if index == other_index:
+                continue
+            no_worse = (float(other["score"]) >= float(record["score"])
+                        and float(other.get("time_seconds", np.nan)) <= float(record.get("time_seconds", np.nan))
+                        and float(other.get("score_std", 0.0)) <= float(record.get("score_std", 0.0)))
+            strictly_better = (float(other["score"]) > float(record["score"])
+                               or float(other.get("time_seconds", np.nan)) < float(record.get("time_seconds", np.nan))
+                               or float(other.get("score_std", 0.0)) < float(record.get("score_std", 0.0)))
+            if no_worse and strictly_better:
+                dominated = True
+                break
+        if not dominated:
+            indices.append(index)
+    return indices
+
+
+def plot_evolution_pareto_times(records: Sequence[Mapping[str, Any]], output_stem: Union[str, Path]) -> Dict[str, Path]:
+    """Score/time Pareto, candidate times by generation, score/variance."""
+    usable = [r for r in records if not r["failed"] and np.isfinite(float(r.get("time_seconds", np.nan)))]
+    figure, axes = plt.subplots(1, 3, figsize=(17, 6))
+    figure.patch.set_facecolor(BACKGROUND_COLOUR)
+    for record in usable:
+        axes[0].scatter(float(record["time_seconds"]) / 60.0, float(record["score"]),
+                        color=_architecture_colour(str(record["architecture"])), s=55, alpha=0.85)
+    pareto = [usable[index] for index in _pareto_record_indices(usable)] if usable else []
+    pareto = sorted(pareto, key=lambda r: float(r["time_seconds"]))
+    if pareto:
+        axes[0].plot([float(r["time_seconds"]) / 60.0 for r in pareto],
+                     [float(r["score"]) for r in pareto], color=BEST_COLOUR, marker="o", label="Pareto")
+        axes[0].legend(facecolor="#161b22", edgecolor="#30363d", labelcolor=TEXT_COLOUR)
+    axes[0].set_title("Pareto: score vs candidate time", color=TEXT_COLOUR)
+    axes[0].set_xlabel("Candidate minutes"); axes[0].set_ylabel("Score")
+    generations = sorted(set(int(r["group"]) for r in usable))
+    time_groups = [[float(r["time_seconds"]) / 60.0 for r in usable if int(r["group"]) == g] for g in generations]
+    if time_groups:
+        axes[1].boxplot(time_groups, labels=generations)
+    axes[1].set_title("Candidate times by generation", color=TEXT_COLOUR)
+    axes[1].set_xlabel("Generation"); axes[1].set_ylabel("Minutes")
+    for record in usable:
+        axes[2].scatter(float(record.get("score_std", 0.0)), float(record["score"]),
+                        color=_architecture_colour(str(record["architecture"])), s=55, alpha=0.85)
+    axes[2].set_title("Score vs fold-score std", color=TEXT_COLOUR)
+    axes[2].set_xlabel("Fold score std"); axes[2].set_ylabel("Score")
+    for axis in axes:
+        _style_axis(axis)
+    figure.tight_layout()
+    return _save_figure_png_pdf(figure, Path(output_stem))
+
+
+def plot_evolution_visualisations(records: Sequence[Mapping[str, Any]],
+                                  output_directory: Union[str, Path] = ".") -> Dict[str, Dict[str, Path]]:
+    """Save pedigree, diversity/takeover and Pareto/time PNG+PDF figures."""
+    if not records:
+        raise ValueError("No candidate records to plot")
+    directory = Path(output_directory)
+    return {
+        "pedigree": plot_evolution_pedigree(records, directory / "evolution_pedigree"),
+        "diversity_takeover": plot_evolution_diversity_takeover(records, directory / "evolution_diversity_takeover"),
+        "pareto_times": plot_evolution_pareto_times(records, directory / "evolution_pareto_times"),
+    }

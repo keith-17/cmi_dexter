@@ -1,0 +1,29 @@
+{
+ "id": "keithmarange/multibranch-evolution-strategy-ensemble",
+ "title": "multibranch evolution strategy ensemble",
+ "code_file": "multibranch-evolution-strategy-ensemble.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "dataset_sources": [
+  "keithmarange/geminiargonmultibranch"
+ ],
+ "kernel_sources": [
+  "keithmarange/multibranch-evolution-strategy",
+  "keithmarange/multibranch-evolution-6arch",
+  "keithmarange/multibranch-bayes-pruned",
+  "keithmarange/multibranch-evolution",
+  "keithmarange/multibranch-candidate29-score-increase",
+  "packagemanager/pm-155418757-at-12-29-2026-21-44-37",
+  "packagemanager/pm-139637907-at-12-23-2026-11-09-46",
+  "packagemanager/pm-139637907-at-12-27-2026-20-15-53",
+  "packagemanager/pm-139637907-at-12-28-2026-06-30-02"
+ ],
+ "competition_sources": [
+  "cmi-detect-behavior-with-sensor-data"
+ ],
+ "machine_shape": "NvidiaTeslaT4"
+}

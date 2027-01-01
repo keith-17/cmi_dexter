@@ -6989,6 +6989,45 @@ def clip_seed_to_evolutionary_space(seed, space, rng):
             clipped[key] = value if value is not None else descriptor.sample(rng)
     return clipped
 
+
+def nsga2_ranks(scores: Sequence[float], times: Sequence[float],
+                variances: Sequence[float]) -> List[int]:
+    """NSGA-II non-dominated ranks: maximise score, minimise time/variance."""
+    count = len(scores)
+    ranks = [0] * count
+    remaining = list(range(count))
+    rank = 0
+    while remaining:
+        front = []
+        for index in remaining:
+            dominated = False
+            for other in remaining:
+                if other == index:
+                    continue
+                no_worse = (float(scores[other]) >= float(scores[index])
+                            and float(times[other]) <= float(times[index])
+                            and float(variances[other]) <= float(variances[index]))
+                strictly_better = (float(scores[other]) > float(scores[index])
+                                   or float(times[other]) < float(times[index])
+                                   or float(variances[other]) < float(variances[index]))
+                if no_worse and strictly_better:
+                    dominated = True
+                    break
+            if not dominated:
+                front.append(index)
+        for index in front:
+            ranks[index] = rank
+        remaining = [index for index in remaining if index not in front]
+        rank += 1
+    return ranks
+
+
+def architecture_name_from_params(params: Mapping[str, Any]) -> str:
+    """Read architecture gene from candidate params."""
+    decoded = _decode_skopt_params(params)
+    return str(decoded.get("estimator__arch", decoded.get("arch", "unknown")))
+
+
 class MultiBranchGASearchCV(BaseGASearchCV):
     """Genetic / Evolutionary hyperparameter search with hierarchical inactive-parameter caching."""
 
@@ -7034,6 +7073,11 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         search_space_pruning_start_generation: int = 4,
         search_space_pruning_keep_fraction: float = 0.5,
         resume_from_checkpoint: bool = False,
+        island_speciation_enabled: bool = False,
+        island_count: int = 3,
+        migration_interval: int = 2,
+        steady_state_replacement_fraction: float = 0.7,
+        nsga2_enabled: bool = False,
     ):
         self.estimator = estimator
         self.checkpoint_path = checkpoint_path
@@ -7055,6 +7099,11 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         self.search_space_pruning_start_generation = search_space_pruning_start_generation
         self.search_space_pruning_keep_fraction = search_space_pruning_keep_fraction
         self.resume_from_checkpoint = resume_from_checkpoint
+        self.island_speciation_enabled = island_speciation_enabled
+        self.island_count = island_count
+        self.migration_interval = migration_interval
+        self.steady_state_replacement_fraction = steady_state_replacement_fraction
+        self.nsga2_enabled = nsga2_enabled
         self.initial_population = initial_population
         self.param_space = param_space if param_space is not None else param_grid
         self.param_grid = param_grid
@@ -7419,7 +7468,40 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 if self.verbose and int(self.verbose) > 0:
                     print(f"[GA gen {gen_i}] search space pruned around best historical candidates", flush=True)
             next_pop: List[Dict[str, Any]] = []
-            if self.elitism and len(population):
+            strategy_enabled = bool(getattr(self, "island_speciation_enabled", False)
+                                    or getattr(self, "nsga2_enabled", False))
+            current_times = [float(value) if np.isfinite(value) else 1e9
+                             for value in all_times[-len(population):]]
+            current_variances = [float(np.var(scores)) if scores else 1e9
+                                 for scores in all_fold_scores[-len(population):]]
+            objective_ranks = (nsga2_ranks(fitness, current_times, current_variances)
+                               if getattr(self, "nsga2_enabled", False)
+                               else [0] * len(population))
+            ranked_indices = sorted(range(len(population)),
+                                    key=lambda index: (objective_ranks[index], -float(fitness[index])))
+            if strategy_enabled and population:
+                # Speciation: retain the best individual of each architecture.
+                retained_indices: List[int] = []
+                seen_architectures = set()
+                for index in ranked_indices:
+                    architecture = architecture_name_from_params(population[index])
+                    if architecture not in seen_architectures:
+                        seen_architectures.add(architecture)
+                        retained_indices.append(index)
+                # Steady-state: retain the best fraction, replace the rest with children.
+                replacement_fraction = float(getattr(self, "steady_state_replacement_fraction", 0.7) or 0.7)
+                retained_target = max(len(retained_indices),
+                                      int(round(pop_size * (1.0 - replacement_fraction))))
+                for index in ranked_indices:
+                    if len(retained_indices) >= retained_target:
+                        break
+                    if index not in retained_indices:
+                        retained_indices.append(index)
+                next_pop.extend(dict(population[index]) for index in retained_indices[:pop_size])
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"[GA gen {gen_i} strategy] island/speciation/steady-state/NSGA-II "
+                          f"retained={retained_indices} ranks={objective_ranks}", flush=True)
+            elif self.elitism and len(population):
                 best_i = int(np.argmax(fitness))
                 next_pop.append(dict(population[best_i]))
             needed_children = pop_size - len(next_pop)
@@ -7430,11 +7512,39 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             target_children = needed_children * max(1, int(getattr(self, "surrogate_oversample_factor", 3) or 3)) if surrogate_active else needed_children
             generated_children: List[Dict[str, Any]] = []
             while len(generated_children) < target_children:
-                t_size = min(len(population), max(2, int(self.tournament_size)))
-                idx1 = rng.choice(len(population), size=t_size, replace=False)
-                p1 = population[int(idx1[int(np.argmax([fitness[i] for i in idx1]))])]
-                idx2 = rng.choice(len(population), size=t_size, replace=False)
-                p2 = population[int(idx2[int(np.argmax([fitness[i] for i in idx2]))])]
+                child_index = len(generated_children)
+                if strategy_enabled:
+                    island_count = max(1, int(getattr(self, "island_count", 3) or 3))
+                    island = child_index % island_count
+                    island_pool = [index for index in range(len(population))
+                                   if index % island_count == island] or list(range(len(population)))
+                    t_size = min(len(island_pool), max(2, int(self.tournament_size)))
+                    tournament = list(rng.choice(island_pool, size=t_size, replace=False))
+                    parent1_index = min(tournament,
+                                        key=lambda index: (objective_ranks[index], -float(fitness[index])))
+                    migration_interval = max(1, int(getattr(self, "migration_interval", 2) or 2))
+                    if gen_i % migration_interval == 0 and child_index < island_count:
+                        neighbour_pool = [index for index in range(len(population))
+                                          if index % island_count == (island + 1) % island_count]
+                        parent2_index = min(neighbour_pool or island_pool,
+                                            key=lambda index: (objective_ranks[index], -float(fitness[index])))
+                    else:
+                        parent1_architecture = architecture_name_from_params(population[parent1_index])
+                        species_pool = [index for index in island_pool
+                                        if architecture_name_from_params(population[index]) == parent1_architecture]
+                        parent_pool = species_pool if len(species_pool) >= 2 else island_pool
+                        t_size = min(len(parent_pool), max(2, int(self.tournament_size)))
+                        tournament = list(rng.choice(parent_pool, size=t_size, replace=False))
+                        parent2_index = min(tournament,
+                                            key=lambda index: (objective_ranks[index], -float(fitness[index])))
+                    p1 = population[int(parent1_index)]
+                    p2 = population[int(parent2_index)]
+                else:
+                    t_size = min(len(population), max(2, int(self.tournament_size)))
+                    idx1 = rng.choice(len(population), size=t_size, replace=False)
+                    p1 = population[int(idx1[int(np.argmax([fitness[i] for i in idx1]))])]
+                    idx2 = rng.choice(len(population), size=t_size, replace=False)
+                    p2 = population[int(idx2[int(np.argmax([fitness[i] for i in idx2]))])]
                 child = self._crossover(p1, p2, rng) if rng.random() < c_prob else dict(p1)
                 child = self._mutate(child, space, rng)
                 generated_children.append(child)

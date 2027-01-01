@@ -193,3 +193,12 @@ def test_ga_multi_fidelity_surrogate_pruning_and_resume_smoke(tmp_path):
         checkpoint_path=str(checkpoint), resume_from_checkpoint=True)
     resumed.fit(frame, target, groups=groups)
     assert resumed.resumed_candidate_count_ > 0
+
+
+def test_nsga2_ranks_score_time_variance():
+    ranks = utils.nsga2_ranks(
+        scores=[0.8, 0.7, 0.6],
+        times=[100.0, 50.0, 200.0],
+        variances=[0.01, 0.02, 0.03],
+    )
+    assert ranks[0] == 0 and ranks[1] == 0 and ranks[2] > 0
