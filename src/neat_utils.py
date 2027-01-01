@@ -163,12 +163,12 @@ weight_mutate_rate       = 0.45
 weight_replace_rate      = 0.05
 
 [DefaultSpeciesSet]
-compatibility_threshold = 1.2
+compatibility_threshold = 1.8
 
 [DefaultStagnation]
 species_fitness_func = max
 max_stagnation       = 40
-species_elitism      = 5
+species_elitism      = 2
 
 [DefaultReproduction]
 elitism            = 5
@@ -459,14 +459,14 @@ def seed_layered_genome(genome: Any, config: Any, rng: np.random.Generator,
     def add_connection(source: int, target: int, probability: float, scale: float = 0.5) -> None:
         if rng.random() > probability or (source, target) in genome.connections:
             return
-        connection = neat.genes.DefaultConnectionGene((source, target), innovation[0])
+        connection = neat.genes.DefaultConnectionGene((source, target), int((source + 10000) * 20000 + (target + 10000)))
         innovation[0] += 1
         connection.init_attributes(config.genome_config)
         connection.weight = float(rng.normal(0, scale))
         connection.enabled = True
         if hasattr(connection, "innovation"):
             try:
-                connection.innovation = innovation[0]
+                connection.innovation = int((source + 10000) * 20000 + (target + 10000))
             except Exception:
                 pass
         genome.connections[(source, target)] = connection

@@ -258,6 +258,19 @@ def _gp_evaluate(individual: Any) -> float:
     return competition_metric(_Y, predicted, non_target)
 
 
+def _gp_evaluate_string(formula: str) -> float:
+    global _GP_PSET
+    if _GP_PSET is None:
+        pset = gp.PrimitiveSet("MAIN", _GP_FEATURES)
+        pset.addPrimitive(np.add, 2); pset.addPrimitive(np.subtract, 2)
+        pset.addPrimitive(np.multiply, 2); pset.addPrimitive(_protected_div, 2)
+        pset.addPrimitive(np.tanh, 1); pset.addPrimitive(np.sin, 1); pset.addPrimitive(np.cos, 1)
+        pset.addEphemeralConstant("rand", _zero_constant)
+        _GP_PSET = pset
+    individual = gp.PrimitiveTree.from_string(formula, _GP_PSET)
+    return _gp_evaluate(individual)
+
+
 def run_genetic_programming(generations: int = 80, population_size: int = 400,
                             checkpoint_path: Optional[str] = None, seed: int = 42,
                             pool: Optional[Any] = None) -> Dict[str, Any]:
@@ -289,7 +302,7 @@ def run_genetic_programming(generations: int = 80, population_size: int = 400,
     population = toolbox.population(n=int(population_size))
     history, top = [], []
     for generation in range(int(generations)):
-        scores = list(pool.map(_gp_evaluate, population)) if pool is not None else [toolbox.evaluate(individual) for individual in population]
+        scores = list(pool.map(_gp_evaluate_string, [str(individual) for individual in population])) if pool is not None else [toolbox.evaluate(individual) for individual in population]
         for individual, score in zip(population, scores):
             individual.fitness.values = (float(score),)
             _record_top(top, float(score), str(individual))
