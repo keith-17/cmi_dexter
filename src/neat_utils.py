@@ -163,7 +163,7 @@ weight_mutate_rate       = 0.45
 weight_replace_rate      = 0.05
 
 [DefaultSpeciesSet]
-compatibility_threshold = 1.8
+compatibility_threshold = 2.6
 
 [DefaultStagnation]
 species_fitness_func = max
@@ -171,7 +171,7 @@ max_stagnation       = 40
 species_elitism      = 2
 
 [DefaultReproduction]
-elitism            = 5
+elitism            = 2
 survival_threshold = 0.40
 min_species_size   = 2
 """
