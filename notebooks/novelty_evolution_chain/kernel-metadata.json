@@ -1,0 +1,24 @@
+{
+  "id": "keithmarange/multibranch-novelty-evolution",
+  "title": "multibranch novelty evolution",
+  "code_file": "multibranch-novelty-evolution.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": [
+    "keithmarange/geminiargonmultibranch"
+  ],
+  "kernel_sources": [
+    "packagemanager/pm-139637907-at-12-23-2026-11-09-46",
+    "packagemanager/pm-139637907-at-12-27-2026-20-15-53",
+    "packagemanager/pm-139637907-at-12-28-2026-06-30-02",
+    "packagemanager/pm-155418757-at-12-29-2026-21-44-37"
+  ],
+  "competition_sources": [
+    "cmi-detect-behavior-with-sensor-data"
+  ],
+  "machine_shape": "NvidiaTeslaT4"
+}

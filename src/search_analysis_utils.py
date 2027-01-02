@@ -83,6 +83,123 @@ def _failure_reason(failed: bool, extraction_stopped: bool, fit_stopped: bool) -
     return ""
 
 
+
+SIZE_MARKERS = {0: "^", 1: "o", 2: "h"}  # triangle small, circle medium, hexagon large
+ISLAND_COLOURS = ["#38bdf8", "#f472b6", "#a3e635", "#facc15", "#fb923c"]
+
+
+def _param_value(params: Mapping[str, Any], suffix: str, default: Any = None) -> Any:
+    for key in (f"estimator__{suffix}", suffix):
+        if key in params:
+            return params[key]
+    return default
+
+
+def _size_proxy(params: Mapping[str, Any]) -> float:
+    total = 0.0
+    for suffix in ("branch_units", "fusion_units", "dense_units",
+                   "static_units", "branch_filters"):
+        value = _param_value(params, suffix)
+        if value is not None:
+            try:
+                total += float(np.log1p(max(0.0, float(value))))
+            except (TypeError, ValueError):
+                pass
+    return total
+
+
+def _sensor_completeness(params: Mapping[str, Any]) -> str:
+    modalities = str(_param_value(params, "extractor__modalities", "all") or "all")
+    if modalities in ("imu_only", "imu"):
+        return "imu_only"
+    if modalities == "imu_rot":
+        return "no_tof_thm"
+    tof_modes = _param_value(params, "extractor__tof_modes")
+    thm_modes = _param_value(params, "extractor__thm_modes")
+    if tof_modes is None and thm_modes is None:
+        return "imu_only"
+    if tof_modes is None:
+        return "no_tof"
+    if thm_modes is None:
+        return "no_thm"
+    return "full"
+
+
+def _trait_glyphs(params: Mapping[str, Any], augmentation_tercile: int,
+                  dropout_tercile: int) -> List[str]:
+    """Rule-book trait glyphs, max 2, rarest/most important first."""
+    acc_modes = str(_param_value(params, "extractor__acc_modes", "") or "")
+    rotation_modes = str(_param_value(params, "extractor__rotation_modes", "") or "")
+    glyphs: List[str] = []
+    if "linear" in acc_modes:
+        glyphs.append("L")
+    if "velocity" in acc_modes or "displacement" in acc_modes:
+        glyphs.append("V")
+    if "jerk" in acc_modes:
+        glyphs.append("J")
+    if acc_modes == "raw" and rotation_modes in ("raw", "quaternion", ""):
+        glyphs.append("R")
+    if str(_param_value(params, "extractor__linear_acc_mode", "")) == "quaternion" \
+            or bool(_param_value(params, "extractor__world_frame_acc", False)):
+        glyphs.append("G")
+    if "quaternion" in rotation_modes or "angular" in rotation_modes:
+        glyphs.append("Q")
+    if bool(_param_value(params, "extractor__tof_spatial_features", False)):
+        glyphs.append("T")
+    if bool(_param_value(params, "extractor__thermal_features", False)):
+        glyphs.append("H")
+    if _param_value(params, "extractor__signal_descriptors__signal") is not None:
+        glyphs.append("S")
+    if augmentation_tercile == 2:
+        glyphs.append("A")
+    if dropout_tercile == 2:
+        glyphs.append("D")  # heavy dropout tercile
+    return glyphs[:2]
+
+
+def _augmentation_strength(params: Mapping[str, Any]) -> float:
+    total = 0.0
+    for suffix in ("augmentor__prob", "augmentor__per_aug_prob",
+                   "augmentor__jitter_sigma", "augmentor__noise_std",
+                   "augmentor__scaling_sigma", "augmentor__warp_sigma",
+                   "augmentor__channel_drop_prob", "augmentor__sensor_drop_prob",
+                   "augmentor__mixup_alpha"):
+        value = _param_value(params, suffix)
+        if value is not None:
+            try:
+                total += float(value)
+            except (TypeError, ValueError):
+                pass
+    return total
+
+
+def _dropout_strength(params: Mapping[str, Any]) -> float:
+    total = 0.0
+    for suffix in ("dropout", "branch_dropout", "conv_dropout",
+                   "static_dropout", "fusion_dropout", "spectrogram_dropout"):
+        value = _param_value(params, suffix)
+        if value is not None:
+            try:
+                total += float(value)
+            except (TypeError, ValueError):
+                pass
+    weight_decay = _param_value(params, "weight_decay")
+    if weight_decay is not None:
+        try:
+            total += float(np.log10(max(float(weight_decay), 1e-12)) + 12.0) / 12.0
+        except (TypeError, ValueError):
+            pass
+    return total
+
+
+def _terciles(values: Sequence[float]) -> List[int]:
+    numeric = np.asarray(values, dtype=float)
+    if numeric.size == 0 or float(np.max(numeric)) <= float(np.min(numeric)):
+        return [1] * len(values)
+    edges = np.quantile(numeric, [1.0 / 3.0, 2.0 / 3.0])
+    return [int(v) for v in np.digitize(numeric, edges)]
+
+
 def collect_search_candidate_records(
     cv_results: Mapping[str, Any],
     search_mode: str,
@@ -143,6 +260,46 @@ def collect_search_candidate_records(
                 "fidelity": str(metadata.get("fidelity", "full")) if isinstance(metadata, Mapping) else "full",
             }
         )
+    size_terciles = _terciles([_size_proxy(r["params"]) for r in records])
+    augmentation_terciles = _terciles(
+        [_augmentation_strength(r["params"]) for r in records])
+    dropout_terciles = _terciles([_dropout_strength(r["params"]) for r in records])
+    for index, record in enumerate(records):
+        params = record["params"]
+        metadata = _sequence_value(results.get("candidate_metadata"), index, {}) or {}
+        details = _sequence_value(results.get("candidate_details"), index, []) or []
+        first_detail = details[0] if details and isinstance(details[0], Mapping) else {}
+        record["size_proxy"] = _size_proxy(params)
+        record["size_tercile"] = size_terciles[index]
+        record["augmentation_tercile"] = augmentation_terciles[index]
+        record["dropout_tercile"] = dropout_terciles[index]
+        record["dropout_strength"] = _dropout_strength(params)
+        record["aux_on"] = bool(
+            _param_value(params, "use_auxiliary_heads", False)
+            or _param_value(params, "use_gesture_auxiliary_head", False)
+            or _param_value(params, "use_orientation_auxiliary_head", False)
+            or _param_value(params, "use_phase_auxiliary_head", False))
+        record["phase_aux_on"] = bool(
+            _param_value(params, "use_phase_auxiliary_head", False))
+        record["spectrogram_on"] = bool(
+            _param_value(params, "use_spectrogram_branch", False))
+        record["sensor_completeness"] = _sensor_completeness(params)
+        record["trait_glyphs"] = _trait_glyphs(
+            params, augmentation_terciles[index], dropout_terciles[index])
+        record["candidate_id"] = metadata.get("candidate_id")
+        record["parent_ids"] = list(metadata.get("parent_ids") or [])
+        record["island_id"] = metadata.get("island_id")
+        record["species"] = (f"{metadata.get('species_architecture')}|"
+                             f"{metadata.get('species_extractor_family')}"
+                             if metadata.get("species_architecture") else record["architecture"])
+        record["novelty_score"] = metadata.get("novelty_score")
+        record["blended_score"] = metadata.get("blended_score")
+        record["operator"] = metadata.get("operator")
+        record["status"] = metadata.get("status", "failed" if record["failed"] else "scored")
+        record["imu_only_score"] = first_detail.get("imu_only_score")
+        record["subject_score_std"] = first_detail.get("subject_score_std")
+        record["calibration_ece"] = first_detail.get("calibration_ece")
+        record["trainable_params"] = first_detail.get("trainable_params")
     return records
 
 
@@ -436,64 +593,139 @@ def _save_figure_png_pdf(figure: Any, output_stem: Path) -> Dict[str, Path]:
     return paths
 
 
-def plot_evolution_pedigree(records: Sequence[Mapping[str, Any]], output_stem: Union[str, Path]) -> Dict[str, Path]:
-    """Pedigree: generations across, individuals down, architecture colours, scores.
+def _marker_style(record: Mapping[str, Any]) -> Dict[str, Any]:
+    """Rule-book marker: colour architecture, shape size, fill spectrogram,
+    border aux (dashed when phase head on)."""
+    colour = _architecture_colour(str(record["architecture"]))
+    spectrogram_on = bool(record.get("spectrogram_on"))
+    aux_on = bool(record.get("aux_on"))
+    return {
+        "marker": SIZE_MARKERS.get(int(record.get("size_tercile", 1)), "o"),
+        "facecolors": colour if spectrogram_on else "none",
+        "edgecolors": "#000000" if aux_on else colour,
+        "linewidths": 2.4 if aux_on else 1.4,
+        "linestyles": (0, (3, 1.5)) if record.get("phase_aux_on") else "solid",
+    }
 
-    Arrows are exact parameter clones carried into the next generation only;
-    crossover/mutation parent IDs are not recorded, so none are fabricated.
+
+def plot_evolution_pedigree(records: Sequence[Mapping[str, Any]], output_stem: Union[str, Path]) -> Dict[str, Path]:
+    """Rule-book pedigree: every candidate, genes/family traits visible.
+
+    Colour architecture, shape size tercile (triangle/circle/hexagon),
+    area score within generation, gold outline generation best, filled
+    spectrogram on / hollow off, thick border aux on (dashed phase),
+    white inner dot IMU-only/no-ToF, trait glyphs beside markers,
+    arrows real logged parents coloured by island, island background bands.
     """
     generations = sorted(set(int(record["group"]) for record in records))
     max_position = max(int(record["position"]) for record in records)
-    figure, axis = plt.subplots(figsize=(max(10, len(generations) * 1.7), max(7, max_position * 0.55)))
+    figure, axis = plt.subplots(
+        figsize=(max(12, len(generations) * 1.9), max(8, max_position * 0.5)))
     figure.patch.set_facecolor(BACKGROUND_COLOUR)
-    by_generation_position = {(int(r["group"]), int(r["position"])): r for r in records}
-    pedigree_graph = nx.DiGraph() if NETWORKX_AVAILABLE else None
-    pedigree_positions = {}
-    if pedigree_graph is not None:
-        for record in records:
-            node = (int(record["group"]), int(record["position"]))
-            pedigree_graph.add_node(node, architecture=str(record["architecture"]), score=float(record["score"]))
-            pedigree_positions[node] = node
-        for record in records:
-            for candidate in records:
-                if int(candidate["group"]) == int(record["group"]) + 1 and candidate["params"] == record["params"]:
-                    pedigree_graph.add_edge((int(record["group"]), int(record["position"])),
-                                            (int(candidate["group"]), int(candidate["position"])))
-                    break
+    # Y grouped by island then species then position, per generation.
+    coordinates: Dict[Any, Any] = {}
+    island_bands: Dict[int, List[float]] = {}
+    for generation in generations:
+        generation_records = [r for r in records if int(r["group"]) == generation]
+        ordered = sorted(generation_records, key=lambda r: (
+            int(r["island_id"]) if r.get("island_id") is not None else 0,
+            str(r.get("species", "")), int(r["position"])))
+        for rank, record in enumerate(ordered, start=1):
+            coordinates[id(record)] = (generation, rank)
+            if record.get("island_id") is not None:
+                island_bands.setdefault(int(record["island_id"]), []).append(rank)
+    for island_id, ranks in sorted(island_bands.items()):
+        axis.axhspan(min(ranks) - 0.5, max(ranks) + 0.5,
+                     color=ISLAND_COLOURS[island_id % len(ISLAND_COLOURS)],
+                     alpha=0.07, zorder=0)
+        axis.text(min(generations) - 0.45, float(np.mean(ranks)),
+                  f"island {island_id}", color=TEXT_COLOUR, fontsize=8,
+                  ha="right", va="center", rotation=90)
+    by_candidate_id = {str(r["candidate_id"]): r for r in records if r.get("candidate_id")}
     for record in records:
-        generation = int(record["group"])
-        position = int(record["position"])
-        colour = _architecture_colour(str(record["architecture"]))
-        if record["failed"]:
-            axis.scatter(generation, position, s=650, marker="x", color=FAILED_COLOUR, linewidths=2)
+        child_x, child_y = coordinates[id(record)]
+        island_id = int(record["island_id"]) if record.get("island_id") is not None else 0
+        arrow_colour = ISLAND_COLOURS[island_id % len(ISLAND_COLOURS)]
+        for parent_id in record.get("parent_ids") or []:
+            parent = by_candidate_id.get(str(parent_id))
+            if parent is None:
+                continue
+            parent_x, parent_y = coordinates[id(parent)]
+            axis.annotate("", xy=(child_x - 0.18, child_y),
+                          xytext=(parent_x + 0.18, parent_y),
+                          arrowprops={"arrowstyle": "->", "color": arrow_colour,
+                                      "alpha": 0.45, "linewidth": 0.9,
+                                      "linestyle": "-" if len(record.get("parent_ids") or []) > 1 else (0, (2, 2))},
+                          zorder=1)
+    generation_best: Dict[int, float] = {}
+    for generation in generations:
+        scored = [float(r["score"]) for r in records
+                  if int(r["group"]) == generation and not r["failed"]
+                  and np.isfinite(float(r["score"]))]
+        generation_best[generation] = max(scored) if scored else float("nan")
+    for record in records:
+        generation, rank = coordinates[id(record)]
+        score = float(record["score"])
+        if record["failed"] or not np.isfinite(score):
+            axis.scatter(generation, rank, s=420, marker="x",
+                         color=FAILED_COLOUR, linewidths=2, zorder=3)
             continue
-        axis.scatter(generation, position, s=760, color=colour,
-                     edgecolors=TEXT_COLOUR if record["cached"] else "none", linewidths=1.6, zorder=3)
-        axis.text(generation, position, f"{float(record['score']):.3f}", ha="center", va="center",
-                  fontsize=7, color="#111827", weight="bold", zorder=4)
-        if pedigree_graph is None:
-            for candidate in records:
-                if int(candidate["group"]) == generation + 1 and candidate["params"] == record["params"]:
-                    axis.annotate("", xy=(generation + 1, int(candidate["position"])),
-                                  xytext=(generation, position),
-                                  arrowprops={"arrowstyle": "->", "color": TEXT_COLOUR, "alpha": 0.65})
-                    break
-    if pedigree_graph is not None and pedigree_graph.number_of_edges():
-        nx.draw_networkx_edges(pedigree_graph, pedigree_positions, ax=axis,
-                               edge_color=TEXT_COLOUR, alpha=0.65, arrows=True)
+        generation_scores = [float(r["score"]) for r in records
+                             if int(r["group"]) == generation and not r["failed"]
+                             and np.isfinite(float(r["score"]))]
+        score_low = min(generation_scores) if generation_scores else 0.0
+        score_high = max(generation_scores) if generation_scores else 1.0
+        area = 260.0 + 700.0 * ((score - score_low) / max(1e-9, score_high - score_low))
+        style = _marker_style(record)
+        is_best = score >= generation_best.get(generation, float("inf")) - 1e-12
+        axis.scatter(generation, rank, s=area, zorder=3, **style)
+        if is_best:
+            axis.scatter(generation, rank, s=area * 1.55, marker=style["marker"],
+                         facecolors="none", edgecolors=BEST_COLOUR,
+                         linewidths=2.6, zorder=4)
+        if record.get("sensor_completeness") in ("imu_only", "no_tof", "no_tof_thm"):
+            axis.scatter(generation, rank, s=55, marker="o", color="#ffffff",
+                         edgecolors="#111827", linewidths=0.8, zorder=5)
+        elif record.get("sensor_completeness") == "no_thm":
+            axis.scatter(generation, rank, s=55, marker="D", color="#ffffff",
+                         edgecolors="#111827", linewidths=0.8, zorder=5)
+        axis.text(generation, rank, f"{score:.3f}", ha="center", va="center",
+                  fontsize=6.5, color="#111827" if record.get("spectrogram_on") else TEXT_COLOUR,
+                  weight="bold", zorder=6)
+        glyphs = "".join(record.get("trait_glyphs") or [])
+        if glyphs:
+            axis.text(generation + 0.34, rank, glyphs, ha="left", va="center",
+                      fontsize=7, color=TEXT_COLOUR, weight="bold", zorder=6)
     axis.set_xticks(generations)
     axis.set_xlabel("Generation")
     axis.set_yticks(range(1, max_position + 1))
     axis.invert_yaxis()
-    axis.set_ylabel("Individual in generation")
-    axis.set_title("Evolution pedigree: architecture colour, score in node, arrows exact clones", color=TEXT_COLOUR)
+    axis.set_ylabel("Candidate in generation (grouped by island/species)")
+    axis.set_title(
+        "Evolution pedigree: colour architecture, shape size tercile, area score, "
+        "gold generation best, filled spectrogram, border aux (dashed phase), "
+        "white dot IMU-only/no-ToF, glyphs traits, arrows parents by island",
+        color=TEXT_COLOUR, fontsize=10)
     handles = [plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=colour,
                           markersize=10, label=name)
                for name, colour in ARCHITECTURE_COLOURS.items()
                if any(str(r["architecture"]) == name for r in records)]
-    if handles:
-        axis.legend(handles=handles, title="Architecture", facecolor="#161b22",
-                    edgecolor="#30363d", labelcolor=TEXT_COLOUR, loc="best")
+    handles += [
+        plt.Line2D([0], [0], marker="^", color="w", markerfacecolor=TEXT_COLOUR,
+                   markersize=10, label="small"),
+        plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=TEXT_COLOUR,
+                   markersize=10, label="medium"),
+        plt.Line2D([0], [0], marker="h", color="w", markerfacecolor=TEXT_COLOUR,
+                   markersize=11, label="large"),
+        plt.Line2D([0], [0], marker="o", color="w", markerfacecolor="none",
+                   markeredgecolor=TEXT_COLOUR, markersize=10, label="spectrogram off (hollow)"),
+        plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=TEXT_COLOUR,
+                   markeredgecolor="#000000", markeredgewidth=2.4,
+                   markersize=10, label="aux on (thick border)"),
+    ]
+    axis.legend(handles=handles, title="Architecture / size / traits",
+                facecolor="#161b22", edgecolor="#30363d",
+                labelcolor=TEXT_COLOUR, loc="best", fontsize=8)
     _style_axis(axis)
     figure.tight_layout()
     return _save_figure_png_pdf(figure, Path(output_stem))
@@ -571,14 +803,9 @@ def plot_evolution_pareto_times(records: Sequence[Mapping[str, Any]], output_ste
     usable = [r for r in records if not r["failed"] and np.isfinite(float(r.get("time_seconds", np.nan)))]
     figure, axes = plt.subplots(1, 3, figsize=(17, 6))
     figure.patch.set_facecolor(BACKGROUND_COLOUR)
-    if SEABORN_AVAILABLE and usable:
-        sns.scatterplot(x=[float(r["time_seconds"]) / 60.0 for r in usable],
-                        y=[float(r["score"]) for r in usable],
-                        hue=[str(r["architecture"]) for r in usable], ax=axes[0], s=55, alpha=0.85)
-    else:
-        for record in usable:
-            axes[0].scatter(float(record["time_seconds"]) / 60.0, float(record["score"]),
-                            color=_architecture_colour(str(record["architecture"])), s=55, alpha=0.85)
+    for record in usable:
+        axes[0].scatter(float(record["time_seconds"]) / 60.0, float(record["score"]),
+                        s=150, alpha=0.9, **_marker_style(record))
     pareto = [usable[index] for index in _pareto_record_indices(usable)] if usable else []
     pareto = sorted(pareto, key=lambda r: float(r["time_seconds"]))
     if pareto:
@@ -593,16 +820,97 @@ def plot_evolution_pareto_times(records: Sequence[Mapping[str, Any]], output_ste
         sns.boxplot(data=time_groups, ax=axes[1])
         axes[1].set_xticklabels(generations)
     elif time_groups:
-        axes[1].boxplot(time_groups, labels=generations)
+        axes[1].boxplot(time_groups, tick_labels=generations)
     axes[1].set_title("Candidate times by generation", color=TEXT_COLOUR)
     axes[1].set_xlabel("Generation"); axes[1].set_ylabel("Minutes")
     for record in usable:
-        axes[2].scatter(float(record.get("score_std", 0.0)), float(record["score"]),
-                        color=_architecture_colour(str(record["architecture"])), s=55, alpha=0.85)
-    axes[2].set_title("Score vs fold-score std", color=TEXT_COLOUR)
-    axes[2].set_xlabel("Fold score std"); axes[2].set_ylabel("Score")
+        subject_std = record.get("subject_score_std")
+        variance_value = (float(subject_std) if subject_std is not None
+                          and np.isfinite(float(subject_std))
+                          else float(record.get("score_std", 0.0) or 0.0))
+        axes[2].scatter(variance_value, float(record["score"]),
+                        s=150, alpha=0.9, **_marker_style(record))
+    axes[2].set_title("Score vs per-subject score std", color=TEXT_COLOUR)
+    axes[2].set_xlabel("Per-subject score std"); axes[2].set_ylabel("Score")
     for axis in axes:
         _style_axis(axis)
+    figure.tight_layout()
+    return _save_figure_png_pdf(figure, Path(output_stem))
+
+
+
+def _trait_value(record: Mapping[str, Any], trait: str) -> str:
+    params = record["params"]
+    if trait == "architecture":
+        return str(record["architecture"])
+    if trait == "size_tercile":
+        return ("small", "medium", "large")[int(record.get("size_tercile", 1))]
+    if trait == "aux_on":
+        return "aux on" if record.get("aux_on") else "aux off"
+    if trait == "spectrogram_on":
+        return "spectrogram on" if record.get("spectrogram_on") else "spectrogram off"
+    if trait == "sensor_completeness":
+        return str(record.get("sensor_completeness", "full"))
+    if trait == "extractor_transform":
+        return str(_param_value(params, "extractor__acc_modes", "unknown"))
+    if trait == "augmentation_tercile":
+        return ("low", "medium", "high")[int(record.get("augmentation_tercile", 1))]
+    if trait == "dropout_tercile":
+        return ("low dropout", "medium dropout", "heavy dropout D")[
+            int(record.get("dropout_tercile", 1))]
+    if trait == "lr_batch":
+        learning_rate = _param_value(params, "learning_rate", 0) or 0
+        batch_size = _param_value(params, "batch_size", 0) or 0
+        return f"lr {float(learning_rate):.0e} x batch {int(batch_size)}"
+    return "unknown"
+
+
+def plot_evolution_trait_panels(records: Sequence[Mapping[str, Any]],
+                                output_stem: Union[str, Path]) -> Dict[str, Path]:
+    """Small multiples: trait survival per generation + carrier mean score.
+
+    Panels: architecture, size, aux, spectrogram, sensor completeness,
+    extractor transform, augmentation tercile, dropout/regularisation
+    tercile (heavy dropout visible), learning-rate x batch band.
+    """
+    traits = ["architecture", "size_tercile", "aux_on", "spectrogram_on",
+              "sensor_completeness", "extractor_transform",
+              "augmentation_tercile", "dropout_tercile", "lr_batch"]
+    generations = sorted(set(int(r["group"]) for r in records))
+    figure, axes = plt.subplots(3, 3, figsize=(19, 14))
+    figure.patch.set_facecolor(BACKGROUND_COLOUR)
+    for axis, trait in zip(axes.flat, traits):
+        values = sorted(set(_trait_value(r, trait) for r in records))
+        for value_index, value in enumerate(values):
+            shares = []
+            carrier_means = []
+            for generation in generations:
+                generation_records = [r for r in records if int(r["group"]) == generation]
+                carriers = [r for r in generation_records
+                            if _trait_value(r, trait) == value]
+                shares.append(len(carriers) / max(1, len(generation_records)))
+                scored = [float(r["score"]) for r in carriers
+                          if not r["failed"] and np.isfinite(float(r["score"]))]
+                carrier_means.append(float(np.mean(scored)) if scored else np.nan)
+            colour = ISLAND_COLOURS[value_index % len(ISLAND_COLOURS)] \
+                if trait != "architecture" else _architecture_colour(value)
+            axis.plot(generations, shares, marker="o", color=colour,
+                      label=f"{value} share")
+            twin = axis.twinx()
+            twin.plot(generations, carrier_means, marker="s", linestyle="--",
+                      color=colour, alpha=0.75)
+            twin.set_ylim(0.55, 0.85)
+            twin.tick_params(colors=TEXT_COLOUR, labelsize=7)
+        axis.set_title(f"{trait}: survival share (solid) + carrier mean score (dashed)",
+                       color=TEXT_COLOUR, fontsize=9)
+        axis.set_xlabel("Generation")
+        axis.set_ylabel("Population share")
+        axis.set_ylim(-0.03, 1.03)
+        axis.legend(facecolor="#161b22", edgecolor="#30363d",
+                    labelcolor=TEXT_COLOUR, fontsize=7, loc="best")
+        _style_axis(axis)
+    figure.suptitle("Trait panels: did the trait survive, and did carriers score better?",
+                    color=TEXT_COLOUR, fontsize=13)
     figure.tight_layout()
     return _save_figure_png_pdf(figure, Path(output_stem))
 
@@ -629,6 +937,8 @@ def plot_evolution_visualisations(records: Sequence[Mapping[str, Any]],
         pedigree_paths["html"] = html_path
     return {
         "pedigree": pedigree_paths,
+        "trait_panels": plot_evolution_trait_panels(
+            records, directory / "evolution_trait_panels"),
         "diversity_takeover": plot_evolution_diversity_takeover(records, directory / "evolution_diversity_takeover"),
         "pareto_times": plot_evolution_pareto_times(records, directory / "evolution_pareto_times"),
     }

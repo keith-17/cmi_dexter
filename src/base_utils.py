@@ -2335,6 +2335,7 @@ class RotationExtractor(HoneycombBase):
             raise ValueError(
                 "Quaternion samples must be finite and nonzero in rot_w, rot_x, rot_y, rot_z"
             )
+        raw_q = q.copy()
         q = q / norms
 
         if self.fix_quaternion_sign:
@@ -2348,7 +2349,15 @@ class RotationExtractor(HoneycombBase):
             return pd.DataFrame(index=df.index)
 
         for mode in self.rot_modes_:
-            if mode == "quaternion":
+            if mode == "raw":
+                parts.append(
+                    pd.DataFrame(
+                        raw_q,
+                        columns=[c + "_raw" for c in self.rot_cols_],
+                        index=df.index,
+                    )
+                )
+            elif mode == "quaternion":
                 parts.append(
                     pd.DataFrame(
                         q,

@@ -20,6 +20,7 @@ import itertools
 import json
 import math
 import os
+import shutil
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +61,12 @@ try:
 except ImportError:
     cma = None
     CMA_AVAILABLE = False
+try:
+    import novelty_evolution_utils as _novelty
+    NOVELTY_AVAILABLE = True
+except ImportError:  # pragma: no cover - dataset snapshot without the module
+    _novelty = None
+    NOVELTY_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # Speed layer (23 Dec 2026, Keith points 1,2,3,5,6,9,10,16,22 only)
@@ -973,7 +980,7 @@ MODALITY_ALIASES = {
 }
 LINEAR_ACC_FRAMES = ("body", "world")
 DESCRIPTOR_NAMING_MODES = ("legacy", "canonical")
-ROTATION_MODE_SET = {"quaternion", "angular_velocity", "euler", "rot6d", "angular_distance", "angular_accel", "angular_jerk"}
+ROTATION_MODE_SET = {"raw", "quaternion", "angular_velocity", "euler", "rot6d", "angular_distance", "angular_accel", "angular_jerk"}
 TOF_MODE_SET = {"raw", "pooled_stats", "sensor_stats", "block_2x2", "block_4x4"}
 
 
@@ -6976,6 +6983,101 @@ def _model_timing_details(model):
             "fit_stopped":bool(getattr(step,"timed_out_",False)),
             "cache_stats_delta":dict(getattr(step,"cache_stats_delta_",{}) or {}),
             "speed_cache_bytes":_speed_cache_bytes(),"ram_status":_format_ram_status()}
+
+def _candidate_fold_metrics(model: Any, X_va: pd.DataFrame, y_va: Any) -> Dict[str, Any]:
+    """IMU-only, per-subject variance, calibration and behaviour from proba.
+
+    One extra sequence-level inference per fold (extraction is cached).
+    Every field is best-effort: failures return NaNs, never break scoring.
+    IMU-only = validation sequences with no thermopile and no time-of-flight
+    readings at all (true IMU-only sequences, count logged alongside).
+    """
+    metrics: Dict[str, Any] = {
+        "imu_only_score": float("nan"), "imu_only_count": 0,
+        "subject_score_variance": float("nan"), "subject_score_std": float("nan"),
+        "subject_count": 0, "calibration_ece": float("nan"),
+        "brier_score": float("nan"), "log_loss": float("nan"),
+        "binary_f1": float("nan"), "gesture_f1": float("nan"),
+        "behaviour_mean_proba": None, "trainable_params": None,
+    }
+    try:
+        step = model
+        named_steps = getattr(model, "named_steps", None)
+        if isinstance(named_steps, dict) and named_steps:
+            step = next(reversed(named_steps.values()))
+        torch_model = getattr(step, "model_", None)
+        if torch_model is not None and hasattr(torch_model, "parameters"):
+            metrics["trainable_params"] = int(sum(
+                parameter.numel() for parameter in torch_model.parameters()
+                if parameter.requires_grad))
+        proba = np.asarray(model.predict_proba(X_va), dtype=float)
+        classes = [str(c) for c in getattr(step, "classes_", getattr(model, "classes_", []))]
+        if proba.ndim != 2 or not classes or proba.shape[1] != len(classes):
+            return metrics
+        seq_order = pd.Index(X_va[SEQ_COL].astype(str).unique(), name=SEQ_COL)
+        if len(seq_order) != proba.shape[0]:
+            return metrics
+        seq_y = _sequence_level_truth(y_va, "bfrb", seq_index=seq_order)
+        y_true = seq_y["bfrb"].astype(str)
+        y_pred = pd.Series(np.asarray(classes)[proba.argmax(axis=1)],
+                           index=seq_order, name="bfrb")
+        components = competition_score(y_true, y_pred)
+        metrics["binary_f1"] = float(components["binary_f1"])
+        metrics["gesture_f1"] = float(components["gesture_f1"])
+        metrics["behaviour_mean_proba"] = [float(v) for v in proba.mean(axis=0)]
+        clipped = np.clip(proba, 1e-12, 1.0)
+        class_index = {name: j for j, name in enumerate(classes)}
+        true_index = np.array([class_index.get(str(v), -1) for v in y_true])
+        known = true_index >= 0
+        if known.any():
+            one_hot = np.zeros_like(clipped)
+            one_hot[np.arange(len(true_index))[known], true_index[known]] = 1.0
+            metrics["brier_score"] = float(np.mean(np.sum((clipped - one_hot) ** 2, axis=1)))
+            metrics["log_loss"] = float(-np.mean(np.log(
+                clipped[np.arange(len(true_index))[known], true_index[known]])))
+            confidence = clipped.max(axis=1)
+            correct = (proba.argmax(axis=1) == true_index).astype(float)
+            ece = 0.0
+            for bin_low in np.linspace(0.0, 0.9, 10):
+                in_bin = (confidence > bin_low) & (confidence <= bin_low + 0.1)
+                if in_bin.any():
+                    ece += float(in_bin.mean()) * abs(
+                        float(correct[in_bin].mean()) - float(confidence[in_bin].mean()))
+            metrics["calibration_ece"] = float(ece)
+        thm_columns = [c for c in X_va.columns if str(c).startswith("thm_")]
+        tof_columns = [c for c in X_va.columns if str(c).startswith("tof_")]
+        sequence_ids = X_va[SEQ_COL].astype(str)
+        has_thm = (X_va[thm_columns].notna().any(axis=1).groupby(sequence_ids).max()
+                   .reindex(seq_order).fillna(False).to_numpy(dtype=bool)
+                   if thm_columns else np.zeros(len(seq_order), dtype=bool))
+        has_tof = (X_va[tof_columns].notna().any(axis=1).groupby(sequence_ids).max()
+                   .reindex(seq_order).fillna(False).to_numpy(dtype=bool)
+                   if tof_columns else np.zeros(len(seq_order), dtype=bool))
+        imu_only = ~(has_thm | has_tof)
+        metrics["imu_only_count"] = int(imu_only.sum())
+        metrics["has_thm_fraction"] = float(has_thm.mean()) if len(has_thm) else float("nan")
+        metrics["has_tof_fraction"] = float(has_tof.mean()) if len(has_tof) else float("nan")
+        if imu_only.sum() >= 2:
+            metrics["imu_only_score"] = float(competition_score(
+                y_true[imu_only], y_pred[imu_only])["competition_score"])
+        if "subject" in X_va.columns:
+            subject_map = (X_va.groupby(sequence_ids, sort=False)["subject"].first()
+                           .reindex(seq_order).astype(str))
+            subject_scores = []
+            for subject_value in subject_map.unique():
+                subject_mask = (subject_map == subject_value).to_numpy()
+                if subject_mask.sum() >= 2:
+                    subject_scores.append(float(competition_score(
+                        y_true[subject_mask], y_pred[subject_mask])["competition_score"]))
+            metrics["subject_count"] = len(subject_scores)
+            if len(subject_scores) >= 2:
+                metrics["subject_score_variance"] = float(np.var(subject_scores))
+                metrics["subject_score_std"] = float(np.std(subject_scores))
+    except Exception as exc:  # metrics must never break candidate scoring
+        warnings.warn(f"Candidate fold metrics failed: {exc}", RuntimeWarning)
+    return metrics
+
+
 def _evaluate_cv_fold(
     estimator: Any,
     params: Mapping[str, Any],
@@ -7010,6 +7112,7 @@ def _evaluate_cv_fold(
         score = float(scorer(model, X_va, y_va))
         budget_stopped = _model_budget_stopped(model)
         details = _model_timing_details(model)
+        details.update(_candidate_fold_metrics(model, X_va, y_va))
         if details["extraction_timed_out"]:
             return float(error_score), time.monotonic() - fold_started, True, details
         if score < 0 and "Timeout" in str(getattr(model, "fit_error_", "")):
@@ -7164,6 +7267,7 @@ def _save_evolution_checkpoint(
     candidate_cached: Optional[Sequence[bool]] = None,
     rng_state: Optional[Mapping[str, Any]] = None,
     candidate_fidelity: Optional[Sequence[str]] = None,
+    candidate_metadata: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> None:
     """Atomically checkpoint evolution progress after every candidate.
 
@@ -7173,8 +7277,10 @@ def _save_evolution_checkpoint(
     if not path:
         return
     try:
-        scores = [float(np.mean(fold_scores)) for fold_scores in all_fold_scores]
-        best_index = int(np.argmax(scores)) if scores else None
+        scores = [float(np.nanmean(fold_scores)) if len(fold_scores) else float("nan")
+                  for fold_scores in all_fold_scores]
+        finite_scores = [score for score in scores if np.isfinite(score)]
+        best_index = (int(np.nanargmax(scores)) if finite_scores else None)
         _write_bayes_checkpoint(path, {
             "generations": [int(v) for v in generations_recorded],
             "candidate_indices": [int(v) for v in candidate_indices],
@@ -7196,6 +7302,7 @@ def _save_evolution_checkpoint(
             "random_state": random_state,
             "rng_state": dict(rng_state) if rng_state is not None else None,
             "candidate_fidelity": [str(v) for v in (candidate_fidelity or [])],
+            "candidate_metadata": [dict(m) for m in (candidate_metadata or [])],
             "cache_version": CACHE_VERSION,
             "cache_fingerprint": speed_cache_fingerprint(),
             "saved_at": time.time(),
@@ -7360,6 +7467,12 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         migration_interval: int = 2,
         steady_state_replacement_fraction: float = 0.7,
         nsga2_enabled: bool = False,
+        novelty_enabled: bool = False,
+        elitism_count: int = 3,
+        elite_species_top_count: int = 2,
+        screen_fit_cap_seconds: Optional[float] = None,
+        elite_fit_cap_seconds: Optional[float] = None,
+        extraction_cap_seconds: Optional[float] = None,
     ):
         self.estimator = estimator
         self.checkpoint_path = checkpoint_path
@@ -7386,6 +7499,12 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         self.migration_interval = migration_interval
         self.steady_state_replacement_fraction = steady_state_replacement_fraction
         self.nsga2_enabled = nsga2_enabled
+        self.novelty_enabled = novelty_enabled
+        self.elitism_count = elitism_count
+        self.elite_species_top_count = elite_species_top_count
+        self.screen_fit_cap_seconds = screen_fit_cap_seconds
+        self.elite_fit_cap_seconds = elite_fit_cap_seconds
+        self.extraction_cap_seconds = extraction_cap_seconds
         self.initial_population = initial_population
         self.param_space = param_space if param_space is not None else param_grid
         self.param_grid = param_grid
@@ -7443,6 +7562,30 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             population.append(self._sample_individual(space, rng))
         if self.verbose and seeds:
             print(f"[GA] seeded {len(population[:len(seeds)])} initial individuals from Bayes candidates", flush=True)
+        novelty_enabled = bool(getattr(self, "novelty_enabled", False)) and NOVELTY_AVAILABLE
+        if getattr(self, "novelty_enabled", False) and not NOVELTY_AVAILABLE:
+            raise ImportError("novelty_evolution_utils is required for novelty_enabled")
+        novelty_config = _novelty.NoveltyEvolutionConfig(
+            tournament_size=max(1, int(self.tournament_size)),
+            elite_count=max(0, int(getattr(self, "elitism_count", 3) or 0)),
+            island_count=max(1, int(getattr(self, "island_count", 3) or 3)),
+            migration_interval_generations=max(1, int(getattr(self, "migration_interval", 2) or 2)),
+            base_mutation_rate=float(self.mutation_probability
+                                     if self.mutation_probability is not None
+                                     else self.mutation_prob),
+        ) if novelty_enabled else None
+        island_ids = (_novelty.assign_islands(population, novelty_config)
+                      if novelty_enabled else [0] * len(population))
+        mutation_rates = [float(novelty_config.base_mutation_rate)] * len(population) if novelty_enabled else []
+        population_metadata: List[Dict[str, Any]] = []
+        if novelty_enabled:
+            for position, params in enumerate(population, start=1):
+                population_metadata.append(_novelty.child_metadata(
+                    0, position, [], island_ids[position - 1],
+                    _novelty.species_key(params), mutation_rates[position - 1], []))
+                population_metadata[-1]["operator"] = "seed" if position <= len(seeds) else "initial"
+        metadata_by_position: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        novelty_by_generation: Dict[int, Dict[str, Any]] = {}
         gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
         gpu_workers, parallel_folds, parallel_candidates = _gpu_parallel_plan(
             self.n_jobs, gpu_count, len(cv_splits))
@@ -7502,7 +7645,9 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             cache_hits = [False] * len(pop)
             for cand_idx, cand in enumerate(pop, start=1):
                 sig = (_canonical_candidate_key(cand, base_params=base_params)
-                       + f"|{fidelity}|{float(epoch_fraction)}|{len(active_splits)}")
+                       + f"|{fidelity}|{float(epoch_fraction)}|{len(active_splits)}"
+                       + f"|fitcap={getattr(self, 'screen_fit_cap_seconds', None)}"
+                       + f"|extcap={getattr(self, 'extraction_cap_seconds', None)}")
                 if sig in cache:
                     results[cand_idx - 1] = cache[sig]
                     cache_hits[cand_idx - 1] = True
@@ -7511,6 +7656,10 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     cache_hits[cand_idx - 1] = True
                 else:
                     eval_cand = dict(cand)
+                    if getattr(self, "screen_fit_cap_seconds", None) is not None:
+                        eval_cand["estimator__max_candidate_seconds"] = float(self.screen_fit_cap_seconds)
+                    if getattr(self, "extraction_cap_seconds", None) is not None:
+                        eval_cand["estimator__max_extraction_seconds"] = float(self.extraction_cap_seconds)
                     if float(epoch_fraction) < 1.0:
                         for epoch_key in ("estimator__epochs", "epochs"):
                             epoch_value = eval_cand.get(epoch_key, base_params.get(epoch_key))
@@ -7679,7 +7828,14 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             if result is None:
                 raise RuntimeError("Evolutionary candidate evaluation produced no result")
             fold_scores, elapsed, fold_times, fold_budget_stopped, fold_details = result
-            mean_sc = float(np.mean(fold_scores))
+            candidate_status = "scored"
+            if novelty_enabled and any(bool(d.get("extraction_timed_out")) for d in fold_details):
+                # Capped extraction is censored, never a -1 failure score.
+                fold_scores = [float("nan")] * len(fold_scores)
+                candidate_status = "censored_extraction_cap"
+            elif any(bool(d.get("fit_stopped")) for d in fold_details):
+                candidate_status = "censored_fit_cap"
+            mean_sc = float(np.nanmean(fold_scores)) if len(fold_scores) else float("nan")
             recorded_index = int(index if record_index is None else record_index)
             position = (gen_idx, recorded_index)
             if position in recorded_positions:
@@ -7695,11 +7851,14 @@ class MultiBranchGASearchCV(BaseGASearchCV):
             candidate_indices_recorded.append(int(recorded_index + 1))
             candidate_cached_recorded.append(bool(cached_hit))
             all_candidate_fidelity.append(str(fidelity))
-            all_candidate_metadata.append(
+            sidecar_metadata = dict(metadata_by_position.get((int(gen_idx), int(recorded_index)), {}))
+            sidecar_metadata.update(
                 {"generation": int(gen_idx), "position": int(recorded_index + 1),
                  "cached": bool(cached_hit), "fidelity": str(fidelity),
+                 "status": candidate_status,
                  "extraction_fingerprint": extraction_cache_fingerprint(decoded)}
             )
+            all_candidate_metadata.append(sidecar_metadata)
             # Cached elites were not re-evaluated this generation;
             # NaN keeps the fold-time graph counting each real fold once.
             if cached_hit:
@@ -7717,6 +7876,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 candidate_cached=candidate_cached_recorded,
                 rng_state=rng.bit_generator.state,
                 candidate_fidelity=all_candidate_fidelity,
+                candidate_metadata=all_candidate_metadata,
             )
             if self.verbose and int(self.verbose) > 0:
                 tag = " (cached)" if cached_hit else ""
@@ -7735,7 +7895,81 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     print(f"[candidate time] t_extract={detail.get('extraction_seconds')}s t_fit={detail.get('fit_seconds')}s t_total={detail.get('total_seconds')}s {format_speed_cache_delta(detail.get('cache_stats_delta') or {})}", flush=True)
             return mean_sc
 
+        def register_and_annotate_generation(gen_idx, current_population, current_fitness):
+            for position, metadata in enumerate(population_metadata):
+                metadata_by_position[(int(gen_idx), position)] = metadata
+            if not novelty_enabled:
+                return None
+            archive_params = all_params[:-len(current_population)] if len(all_params) >= len(current_population) else []
+            novelty_values = _novelty.novelty_scores(
+                current_population, archive_params, novelty_config, space=space)
+            current_times = [float(v) if np.isfinite(v) else 1e9
+                             for v in all_times[-len(current_population):]]
+            current_variances = []
+            for details in all_candidate_details[-len(current_population):]:
+                subject_variance = details[0].get("subject_score_variance") if details else None
+                current_variances.append(
+                    float(subject_variance) if subject_variance is not None
+                    and np.isfinite(subject_variance) else 1e9)
+            selection_fitness = [float(v) if np.isfinite(v) else -1e9 for v in current_fitness]
+            objective_ranks = nsga2_ranks(selection_fitness, current_times, current_variances)
+            scores = _novelty.selection_scores(
+                current_population, selection_fitness, novelty_values,
+                objective_ranks, gen_idx, novelty_config)
+            fitness_weight, novelty_weight = _novelty.blend_weights(gen_idx, novelty_config)
+            for position, metadata in enumerate(population_metadata):
+                metadata.update({
+                    "novelty_score": float(novelty_values[position]),
+                    "blended_score": float(scores.blended_score[position]),
+                    "fitness_percentile": float(scores.fitness_percentile[position]),
+                    "novelty_percentile": float(scores.novelty_percentile[position]),
+                    "sharing_penalty": float(scores.sharing_penalty[position]),
+                    "nsga2_rank": int(objective_ranks[position]),
+                    "raw_score": float(current_fitness[position]),
+                })
+            for metadata, recorded in zip(population_metadata,
+                                          all_candidate_metadata[-len(current_population):]):
+                recorded.update(metadata)
+            novelty_by_generation[int(gen_idx)] = {
+                "scores": scores, "novelty": novelty_values,
+                "objective_ranks": objective_ranks,
+                "selection_fitness": selection_fitness,
+            }
+            finite_fitness = [float(v) for v in current_fitness if np.isfinite(v)]
+            censored_count = sum(
+                1 for m in all_candidate_metadata[-len(current_population):]
+                if str(m.get("status", "")).startswith("censored"))
+            if self.verbose and int(self.verbose) > 0:
+                print(f"[GA gen {gen_idx} novelty] blend fitness={fitness_weight} "
+                      f"novelty={novelty_weight} best={max(finite_fitness) if finite_fitness else float('nan'):.4f} "
+                      f"mean={float(np.mean(finite_fitness)) if finite_fitness else float('nan'):.4f} "
+                      f"mean_novelty={float(np.mean(novelty_values)):.4f} censored={censored_count} "
+                      f"species={len({_novelty.species_key(params) for params in current_population})}",
+                      flush=True)
+                for metadata in population_metadata:
+                    print("[CandidateRecord] " + json.dumps(metadata, default=str), flush=True)
+            if checkpoint_path:
+                _save_evolution_checkpoint(
+                    checkpoint_path, generations_recorded, candidate_indices_recorded,
+                    all_params, all_fold_scores, all_times, all_fold_times,
+                    int(self.random_state or 42), all_candidate_details,
+                    candidate_cached=candidate_cached_recorded,
+                    rng_state=rng.bit_generator.state,
+                    candidate_fidelity=all_candidate_fidelity,
+                    candidate_metadata=all_candidate_metadata)
+                checkpoint_file = Path(str(checkpoint_path))
+                generation_snapshot = checkpoint_file.with_name(
+                    f"evolution_checkpoint_gen{int(gen_idx):02d}.json")
+                try:
+                    shutil.copyfile(checkpoint_file, generation_snapshot)
+                except Exception as exc:
+                    warnings.warn(f"Generation checkpoint snapshot failed: {exc}", RuntimeWarning)
+            return scores
+
+        for position, metadata in enumerate(population_metadata):
+            metadata_by_position[(0, position)] = metadata
         fitness = evaluate_pop_staged(population, 0)
+        register_and_annotate_generation(0, population, fitness)
         c_prob = float(self.crossover_probability if self.crossover_probability is not None else self.crossover_prob)
         search_space_pruned = False
         for gen_i in range(1, n_gen + 1):
@@ -7749,6 +7983,100 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                 search_space_pruned = True
                 if self.verbose and int(self.verbose) > 0:
                     print(f"[GA gen {gen_i}] search space pruned around best historical candidates", flush=True)
+            if novelty_enabled:
+                generation_state = novelty_by_generation[gen_i - 1]
+                selection = generation_state["scores"]
+                objective_ranks = generation_state["objective_ranks"]
+                selection_fitness = generation_state["selection_fitness"]
+                next_population: List[Dict[str, Any]] = []
+                next_metadata: List[Dict[str, Any]] = []
+                next_island_ids: List[int] = []
+                next_mutation_rates: List[float] = []
+                for elite_index in _novelty.elite_indices(selection, island_ids, novelty_config):
+                    slot = len(next_population) + 1
+                    next_population.append(dict(population[elite_index]))
+                    elite_metadata = _novelty.child_metadata(
+                        gen_i, slot, [population_metadata[elite_index]["candidate_id"]],
+                        island_ids[elite_index],
+                        _novelty.species_key(population[elite_index]),
+                        mutation_rates[elite_index], [])
+                    elite_metadata["operator"] = "elite_carry"
+                    next_metadata.append(elite_metadata)
+                    next_island_ids.append(int(island_ids[elite_index]))
+                    next_mutation_rates.append(float(mutation_rates[elite_index]))
+                migration = _novelty.migration_plan(
+                    selection, island_ids, gen_i, novelty_config)
+                migration_by_target = {entry["to_island"]: entry for entry in migration}
+                migrated_targets = set()
+                while len(next_population) < pop_size:
+                    slot = len(next_population) + 1
+                    child_island = (slot - 1) % novelty_config.island_count
+                    if child_island in migration_by_target and child_island not in migrated_targets:
+                        entry = migration_by_target[child_island]
+                        source_index = int(entry["source_index"])
+                        child = dict(population[source_index])
+                        child_rate = float(mutation_rates[source_index])
+                        child_metadata = _novelty.child_metadata(
+                            gen_i, slot,
+                            [population_metadata[source_index]["candidate_id"]],
+                            child_island, _novelty.species_key(child), child_rate, [],
+                            migrated_from_island=int(entry["from_island"]))
+                        child_metadata["operator"] = "migration"
+                        migrated_targets.add(child_island)
+                    else:
+                        island_pool = _novelty.island_pool(island_ids, child_island) or list(range(len(population)))
+                        parent_one_index = _novelty.tournament_winner(
+                            island_pool, selection, selection_fitness,
+                            objective_ranks, rng, novelty_config)
+                        species_pool = _novelty.same_species_pool(
+                            population, island_ids, parent_one_index)
+                        parent_two_pool = species_pool if len(species_pool) >= 2 else island_pool
+                        parent_two_index = _novelty.tournament_winner(
+                            parent_two_pool, selection, selection_fitness,
+                            objective_ranks, rng, novelty_config)
+                        crossed = bool(rng.random() < float(
+                            self.crossover_probability
+                            if self.crossover_probability is not None else self.crossover_prob))
+                        if crossed:
+                            child = _novelty.uniform_crossover(
+                                population[parent_one_index],
+                                population[parent_two_index], rng)
+                            parent_ids = [population_metadata[parent_one_index]["candidate_id"],
+                                          population_metadata[parent_two_index]["candidate_id"]]
+                            child_rate = _novelty.inherit_mutation_rate(
+                                mutation_rates[parent_one_index],
+                                mutation_rates[parent_two_index], rng, novelty_config)
+                        else:
+                            child = dict(population[parent_one_index])
+                            parent_ids = [population_metadata[parent_one_index]["candidate_id"]]
+                            child_rate = _novelty.adapt_mutation_rate(
+                                mutation_rates[parent_one_index], rng, novelty_config)
+                        child = _novelty.mutate_params(
+                            child, space, child_rate, rng, novelty_config)
+                        child, repairs = _novelty.repair_params(
+                            child, space, rng, novelty_config)
+                        child_metadata = _novelty.child_metadata(
+                            gen_i, slot, parent_ids, child_island,
+                            _novelty.species_key(child), child_rate, repairs)
+                        child_metadata["operator"] = (
+                            "crossover_mutation" if crossed else "mutation")
+                    next_population.append(child)
+                    next_metadata.append(child_metadata)
+                    next_island_ids.append(int(child_island))
+                    next_mutation_rates.append(float(child_rate))
+                population = next_population
+                population_metadata = next_metadata
+                island_ids = next_island_ids
+                mutation_rates = next_mutation_rates
+                for position, metadata in enumerate(population_metadata):
+                    metadata_by_position[(int(gen_i), position)] = metadata
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"[GA gen {gen_i} novelty] elites={novelty_config.elite_count} "
+                          f"migration={migration} mean_mutation_rate="
+                          f"{float(np.mean(mutation_rates)):.3f}", flush=True)
+                fitness = evaluate_pop_staged(population, gen_i)
+                register_and_annotate_generation(gen_i, population, fitness)
+                continue
             next_pop: List[Dict[str, Any]] = []
             strategy_enabled = bool(getattr(self, "island_speciation_enabled", False)
                                     or getattr(self, "nsga2_enabled", False))
@@ -7854,9 +8182,13 @@ class MultiBranchGASearchCV(BaseGASearchCV):
         elite_folds = int(self.elite_reevaluation_folds or 0)
         has_screen_only = any(fidelity == "screen_only" for fidelity in all_candidate_fidelity)
         if elite_folds >= 2 and all_params and (elite_folds > len(cv_splits) or has_screen_only):
-            search_means = [float(np.mean(scores)) for scores in all_fold_scores]
-            ranked = sorted(range(len(all_params)), key=lambda i: search_means[i], reverse=True)
+            search_means = [float(np.nanmean(scores)) if len(scores) else float("nan")
+                            for scores in all_fold_scores]
+            ranked = sorted(
+                (i for i in range(len(all_params)) if np.isfinite(search_means[i])),
+                key=lambda i: search_means[i], reverse=True)
             elite_indices: List[int] = []
+            elite_selection_reasons: Dict[int, str] = {}
             seen_keys = set()
             for index in ranked:
                 key = _canonical_candidate_key(all_params[index], base_params=base_params)
@@ -7864,8 +8196,28 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     continue
                 seen_keys.add(key)
                 elite_indices.append(index)
+                elite_selection_reasons[index] = "top12" if novelty_enabled else "top"
                 if len(elite_indices) >= max(1, int(self.elite_reevaluation_count or 1)):
                     break
+            if novelty_enabled and int(getattr(self, "elite_species_top_count", 0) or 0) > 0:
+                species_counts: Dict[Tuple[str, str], int] = {}
+                for index in ranked:
+                    species = _novelty.species_key(all_params[index])
+                    if species_counts.get(species, 0) >= int(self.elite_species_top_count):
+                        continue
+                    species_counts[species] = species_counts.get(species, 0) + 1
+                    if index in elite_indices:
+                        continue
+                    key = _canonical_candidate_key(all_params[index], base_params=base_params)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    elite_indices.append(index)
+                    elite_selection_reasons[index] = f"species_top{int(self.elite_species_top_count)}:{species[0]}|{species[1]}"
+                if self.verbose and int(self.verbose) > 0:
+                    print(f"[Elite re-evaluation] top{int(self.elite_reevaluation_count or 1)} "
+                          f"+ top{int(self.elite_species_top_count)} per species = "
+                          f"{len(elite_indices)} elites", flush=True)
             n_groups = int(pd.Series(groups).nunique()) if groups is not None else 0
             if groups is not None and n_groups >= elite_folds:
                 elite_splits = list(GroupKFold(n_splits=elite_folds).split(X, y, groups))
@@ -7884,7 +8236,12 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                         f"({len(cv_splits)} fold) -> re-scoring on {elite_folds} folds",
                         flush=True,
                     )
-                elite_cache_key = (_canonical_candidate_key(all_params[index], base_params=base_params)
+                elite_params = dict(all_params[index])
+                if getattr(self, "elite_fit_cap_seconds", None) is not None:
+                    elite_params["estimator__max_candidate_seconds"] = float(self.elite_fit_cap_seconds)
+                if getattr(self, "extraction_cap_seconds", None) is not None:
+                    elite_params["estimator__max_extraction_seconds"] = float(self.extraction_cap_seconds)
+                elite_cache_key = (_canonical_candidate_key(elite_params, base_params=base_params)
                                    + f"|full|1.0|{elite_folds}")
                 if elite_folds == len(cv_splits) and elite_cache_key in cache:
                     fold_scores, elapsed, _, _, _ = cache[elite_cache_key]
@@ -7892,7 +8249,7 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                         print(f"[Elite re-evaluation {rank}/{len(elite_indices)}] cached full result", flush=True)
                 else:
                     fold_scores, elapsed, _, _, _ = _evaluate_candidate_cv(
-                        self.estimator, all_params[index], X, y, groups, cv, self.scoring,
+                        self.estimator, elite_params, X, y, groups, cv, self.scoring,
                         error_score=float(self.error_score),
                         fold_splits=elite_splits,
                         fold_devices=devices if len(devices) > 1 else None,
@@ -7907,6 +8264,9 @@ class MultiBranchGASearchCV(BaseGASearchCV):
                     "elite_folds": elite_folds,
                     "elapsed_seconds": float(elapsed),
                     "params": dict(all_params[index]),
+                    "selection_reason": elite_selection_reasons.get(index, "top"),
+                    "candidate_id": (all_candidate_metadata[index].get("candidate_id")
+                                     if index < len(all_candidate_metadata) else None),
                 })
                 if self.verbose and int(self.verbose) > 0:
                     print(
