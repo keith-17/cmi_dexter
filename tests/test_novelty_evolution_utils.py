@@ -267,7 +267,7 @@ def _novelty_space():
             space[ast.literal_eval(k)] = ast.literal_eval(v.args[0]) if v.args else None
         except (ValueError, SyntaxError):
             space[ast.literal_eval(k)] = None
-        if isinstance(v, ast.Call) and getattr(v.func, "id", "") == "EInt":
+        if isinstance(v, ast.Call) and getattr(v.func, "id", "") in {"EInt", "EFloat"}:
             space[ast.literal_eval(k)] = tuple(ast.literal_eval(a) for a in v.args)
     return root, space
 
@@ -447,3 +447,34 @@ def test_repair_tsfel_preset_domain():
         "estimator__extractor__tsfel_features": "spectral_rich"})
     repaired, repairs = repair_params(params, {}, rng, CONFIG)
     assert repaired == params and repairs == []
+
+
+def test_novelty_focal_gamma_expanded():
+    """Keith 2 Jan: focal_gamma fixed 0.0 -> continuous 0-5, loss focal."""
+    root, space = _novelty_space()
+    assert space["estimator__loss_name"] == ["focal"]
+    lower, upper = space["estimator__focal_gamma"]
+    assert (lower, upper) == (0.0, 5.0)
+    for gamma in (0.0, 1.0, 2.0, 3.0):
+        assert lower <= gamma <= upper
+    # mutation stays in bounds; repair clips out-of-range genes
+    rng = np.random.default_rng(4)
+    descriptor = {"estimator__focal_gamma": FakeFloat(lower, upper)}
+    for _ in range(200):
+        mutated = mutate_params(
+            {"estimator__focal_gamma": 2.0}, descriptor, 1.0, rng, CONFIG)
+        assert lower <= mutated["estimator__focal_gamma"] <= upper
+    repaired, _ = repair_params(
+        {"estimator__focal_gamma": 99.0}, descriptor, rng, CONFIG)
+    assert repaired["estimator__focal_gamma"] == upper
+    repaired, _ = repair_params(
+        {"estimator__focal_gamma": -1.0}, descriptor, rng, CONFIG)
+    assert repaired["estimator__focal_gamma"] == lower
+
+
+def test_novelty_early_stopping_patience_ten():
+    """Keith 2 Jan: novelty early-stopping patience 1 -> 10."""
+    root, space = _novelty_space()
+    assert space["estimator__early_stopping_patience"] == [10]
+    assert space["estimator__epochs"] == [50]
+    assert space["estimator__lr_factor"] == [0.2]  # Keith 2 Jan: 0.5 -> 0.2
