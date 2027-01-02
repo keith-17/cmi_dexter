@@ -980,7 +980,7 @@ MODALITY_ALIASES = {
 }
 LINEAR_ACC_FRAMES = ("body", "world")
 DESCRIPTOR_NAMING_MODES = ("legacy", "canonical")
-ROTATION_MODE_SET = {"raw", "quaternion", "angular_velocity", "euler", "rot6d", "angular_distance", "angular_accel", "angular_jerk"}
+ROTATION_MODE_SET = {"raw", "quaternion", "angular_velocity", "euler", "delta_euler", "rot6d", "angular_distance", "angular_accel", "angular_jerk"}
 TOF_MODE_SET = {"raw", "pooled_stats", "sensor_stats", "block_2x2", "block_4x4"}
 
 
@@ -1223,9 +1223,9 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         return tuple(float(v) for v in val)
 
     def _modes(self):
-        acc = _pipe_modes(self.acc_modes, {"raw", "linear", "jerk"}, name="acc_modes")
+        acc = _pipe_modes(self.acc_modes, {"raw", "smoothed", "velocity", "displacement", "jerk", "linear", "linear_velocity", "linear_displacement", "linear_jerk"}, name="acc_modes")
         rot = _pipe_modes(self.rotation_modes, ROTATION_MODE_SET, name="rotation_modes")
-        thm = _pipe_modes(self.thm_modes, {"raw", "centered", "diff", "centered_diff", "pooled_stats"}, name="thm_modes")
+        thm = _pipe_modes(self.thm_modes, {"raw", "centered", "diff", "centered_diff", "diff_per_second", "centered_diff_per_second", "pooled_stats"}, name="thm_modes")
         tof = _pipe_modes(self.tof_modes, TOF_MODE_SET, name="tof_modes")
         static = _pipe_modes(self.static_channels, STATIC_SOURCES, name="static_channels")
         return acc, rot, thm, tof, static
@@ -1303,7 +1303,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             if preset == "public_core_jerk":
                 acc.add("jerk")
             rot = set(rot) | {"quaternion", "angular_velocity", "angular_distance"}
-        need_linear = "linear" in acc or (signal_used and opts.signal == "linear") or "lin_mag" in static
+        need_linear = bool(acc & {"linear", "linear_velocity", "linear_displacement", "linear_jerk"}) or (signal_used and opts.signal == "linear") or "lin_mag" in static
         need_ang = (
             "angular_velocity" in rot
             or "angular_accel" in rot
@@ -1313,18 +1313,32 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             or (signal_used and opts.signal == "angular_speed")
             or bool(self.orientation_features)
         )
-        names = ["acc_x", "acc_y", "acc_z"]
+        names = []
+        if "raw" in acc:
+            names += ["acc_x", "acc_y", "acc_z"]
+        if "smoothed" in acc:
+            names += ["acc_smooth_x", "acc_smooth_y", "acc_smooth_z"]
+        if "velocity" in acc:
+            names += ["acc_velocity_x", "acc_velocity_y", "acc_velocity_z"]
+        if "displacement" in acc:
+            names += ["acc_displacement_x", "acc_displacement_y", "acc_displacement_z"]
         if self.use_acc_magnitude or preset is not None:
             names.append("acc_mag")
-        if need_linear:
+        if "linear" in acc or preset is not None:
             names += ["lin_x", "lin_y", "lin_z"]
-            if self.use_linear_acc_magnitude or preset is not None:
-                names.append("lin_mag")
+        if "linear_velocity" in acc:
+            names += ["lin_velocity_x", "lin_velocity_y", "lin_velocity_z"]
+        if "linear_displacement" in acc:
+            names += ["lin_displacement_x", "lin_displacement_y", "lin_displacement_z"]
+        if "linear_jerk" in acc:
+            names += ["lin_jerk_x", "lin_jerk_y", "lin_jerk_z"]
+        if need_linear and (self.use_linear_acc_magnitude or preset is not None):
+            names.append("lin_mag")
         if self.world_frame_acc:
             names += ["world_acc_x", "world_acc_y", "world_acc_z"]
         if "jerk" in acc:
             names += ["jerk_x", "jerk_y", "jerk_z"]
-        if "quaternion" in rot or bool(self.orientation_features):
+        if rot & {"raw", "quaternion"} or bool(self.orientation_features):
             names += ["rot_w", "rot_x", "rot_y", "rot_z"]
         if need_ang:
             names += ["ang_x", "ang_y", "ang_z"]
@@ -1340,6 +1354,8 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             names += [f"rot6d_{k}" for k in range(6)]
         if "euler" in rot:
             names += ["euler_x", "euler_y", "euler_z"]
+        if "delta_euler" in rot:
+            names += ["delta_euler_x", "delta_euler_y", "delta_euler_z"]
         for k in self._parsed_lag_diff_scales():
             names += [f"acc_{a}_diff{k}" for a in "xyz"]
             if need_linear:
@@ -1358,6 +1374,10 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 cols += [f"thm_centered_{i}" for i in range(1, 6)]
             if "diff" in thm or "centered_diff" in thm:
                 cols += [f"thm_diff_{i}" for i in range(1, 6)]
+            if "diff_per_second" in thm:
+                cols += [f"thm_diff_per_second_{i}" for i in range(1, 6)]
+            if "centered_diff_per_second" in thm:
+                cols += [f"thm_centered_diff_per_second_{i}" for i in range(1, 6)]
             if "pooled_stats" in thm:
                 cols += ["thm_std", "thm_min", "thm_max"]
             names["thm"] = cols + ["thm_mean"]
@@ -1841,6 +1861,24 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             jerk = np.vstack([np.zeros((1, 3)), np.diff(acc, axis=0) * fs_i])
             for i, a in enumerate("xyz"):
                 columns[f"jerk_{a}"] = jerk[:, i]
+            # Keith 2 Jan sensor-combination genes: smoothed / integrated acc.
+            smooth = np.empty_like(acc)
+            alpha = 0.2
+            smooth[0] = acc[0]
+            for t in range(1, len(acc)):
+                smooth[t] = alpha * acc[t] + (1.0 - alpha) * smooth[t - 1]
+            velocity = np.cumsum(acc, axis=0) / fs_i
+            displacement = np.cumsum(velocity, axis=0) / fs_i
+            lin_velocity = np.cumsum(lin, axis=0) / fs_i
+            lin_displacement = np.cumsum(lin_velocity, axis=0) / fs_i
+            lin_jerk = np.vstack([np.zeros((1, 3)), np.diff(lin, axis=0) * fs_i])
+            for prefix, values in (("acc_smooth", smooth), ("acc_velocity", velocity),
+                                   ("acc_displacement", displacement),
+                                   ("lin_velocity", lin_velocity),
+                                   ("lin_displacement", lin_displacement),
+                                   ("lin_jerk", lin_jerk)):
+                for i, a in enumerate("xyz"):
+                    columns[f"{prefix}_{a}"] = values[:, i]
             for i, a in enumerate("wxyz"):
                 columns[f"rot_{a}"] = q_res[:, i]
             if need_ang:
@@ -1863,10 +1901,13 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
                 r6 = np.nan_to_num(quaternions_to_rot6d(q_res), nan=0.0)
                 for k in range(6):
                     columns[f"rot6d_{k}"] = r6[:, k]
-            if "euler_x" in names:
+            if "euler_x" in names or "delta_euler_x" in names:
                 eul = np.nan_to_num(quaternions_to_euler(q_res, seq="xyz", unwrap=False), nan=0.0)
                 for i, a in enumerate("xyz"):
                     columns[f"euler_{a}"] = eul[:, i]
+                delta_eul = np.vstack([np.zeros((1, 3)), np.diff(eul, axis=0)])
+                for i, a in enumerate("xyz"):
+                    columns[f"delta_euler_{a}"] = delta_eul[:, i]
             for lag_k in self._parsed_lag_diff_scales():
                 d_acc = np.zeros_like(acc)
                 if n_imu > lag_k:
@@ -1984,6 +2025,10 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             parts.append(centered)
         if "diff" in thm or "centered_diff" in thm:
             parts.append(cdiff if "centered_diff" in thm and "diff" not in thm else diff)
+        if "diff_per_second" in thm:
+            parts.append(diff * float(target))
+        if "centered_diff_per_second" in thm:
+            parts.append(cdiff * float(target))
         if "pooled_stats" in thm:
             p_stats = np.stack([
                 np.std(base, axis=1),
@@ -2064,7 +2109,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             idx = [names["imu"].index(f"{prefix}_{a}") for a in "xyz"]
             return imu[:, :, idx]
 
-        if has_imu and "acc_mag" in wanted:
+        if has_imu and "acc_mag" in wanted and "acc_x" in names["imu"]:
             sources["acc_mag"] = {"x": np.linalg.norm(vector("acc"), axis=-1), "fs": rates["imu"], "obs": obs_imu,
                                   "mask": imu_mask, "branch": 0}
         if has_imu and "lin_mag" in wanted and "lin_x" in names["imu"]:
@@ -2138,7 +2183,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
         rates = chunks["rates"]
         names = chunks["channel_names"]["imu"]
         imu, imu_mask = chunks["branches"]["imu"], chunks["masks"]["imu"]
-        acc_idx = [names.index(f"acc_{a}") for a in "xyz"]
+        acc_idx = [names.index(f"acc_{a}") for a in "xyz"] if "acc_x" in names else None
         lin_idx = [names.index(f"lin_{a}") for a in "xyz"] if "lin_x" in names else None
         ang_idx = [names.index(f"ang_{a}") for a in "xyz"] if "ang_x" in names else None
         fs = rates["imu"]
@@ -2150,7 +2195,7 @@ class MultiModalSequenceExtractor(BaseSequenceExtractor):
             present = chunks["present"][i, 0]
             nan3 = np.full((length, 3), np.nan)
             src = {
-                "raw": window[:, acc_idx], "observed": chunks["obs_axes"][i, :length] & present,
+                "raw": window[:, acc_idx] if acc_idx else nan3, "observed": chunks["obs_axes"][i, :length] & present,
                 "linear": window[:, lin_idx] if lin_idx else nan3,
                 "rotation": window[:, ang_idx] if ang_idx else nan3,
                 "rotation_observed": chunks["q_obs"][i, :length] & present,

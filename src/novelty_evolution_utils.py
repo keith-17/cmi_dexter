@@ -217,12 +217,33 @@ def behaviour_descriptor(
     size_tercile: int,
 ) -> np.ndarray:
     """Behaviour descriptor: architecture, extractor, aux, spectrogram, size."""
+    def _mode_count(*keys):
+        for key in keys:
+            if key in params:
+                value = params[key]
+                if value is None:
+                    return 0.0
+                return float(len([t for t in str(value).split("|") if t.strip()]))
+        return 0.0
+    # Sensor-combination genes (Keith 2 Jan): presence + breadth per sensor,
+    # so None / raw / all-together are distinct novelty positions.
+    sensor_block = np.array([
+        1.0 if _mode_count("estimator__extractor__acc_modes", "extractor__acc_modes") else 0.0,
+        _mode_count("estimator__extractor__acc_modes", "extractor__acc_modes") / 9.0,
+        1.0 if _mode_count("estimator__extractor__rotation_modes", "extractor__rotation_modes") else 0.0,
+        _mode_count("estimator__extractor__rotation_modes", "extractor__rotation_modes") / 9.0,
+        1.0 if _mode_count("estimator__extractor__tof_modes", "extractor__tof_modes") else 0.0,
+        _mode_count("estimator__extractor__tof_modes", "extractor__tof_modes") / 5.0,
+        1.0 if _mode_count("estimator__extractor__thm_modes", "extractor__thm_modes") else 0.0,
+        _mode_count("estimator__extractor__thm_modes", "extractor__thm_modes") / 7.0,
+    ])
     blocks = [
         _one_hot_block(architecture_name(params), architectures),
         _one_hot_block(extractor_family_name(params), extractor_families),
         np.array([1.0 if auxiliary_heads_enabled(params) else 0.0]),
         np.array([1.0 if spectrogram_enabled(params) else 0.0]),
         _one_hot_block(str(int(size_tercile)), ["0", "1", "2"]),
+        sensor_block,
     ]
     return np.concatenate(blocks)
 
@@ -254,7 +275,7 @@ def _descriptor_matrix(
         for params, tercile in zip(individuals, terciles)
     ]
     if not rows:
-        width = len(architectures) + len(extractor_families) + 5
+        width = len(architectures) + len(extractor_families) + 13  # aux+spectrogram+size(3)+sensor(8)
         return np.zeros((0, width), dtype=float)
     return np.vstack(rows)
 

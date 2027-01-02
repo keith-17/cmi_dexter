@@ -144,9 +144,11 @@ def _trait_glyphs(params: Mapping[str, Any], augmentation_tercile: int,
         glyphs.append("G")
     if "quaternion" in rotation_modes or "angular" in rotation_modes:
         glyphs.append("Q")
-    if bool(_param_value(params, "extractor__tof_spatial_features", False)):
+    if bool(_param_value(params, "extractor__tof_spatial_features", False)) \
+            or _param_value(params, "extractor__tof_modes") is not None:
         glyphs.append("T")
-    if bool(_param_value(params, "extractor__thermal_features", False)):
+    if bool(_param_value(params, "extractor__thermal_features", False)) \
+            or _param_value(params, "extractor__thm_modes") is not None:
         glyphs.append("H")
     if _param_value(params, "extractor__signal_descriptors__signal") is not None:
         glyphs.append("S")

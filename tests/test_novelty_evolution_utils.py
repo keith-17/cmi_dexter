@@ -226,11 +226,11 @@ def test_novelty_notebook_wide_unit_ranges_and_exposed_keys():
         and isinstance(node.value, ast.Dict))
     space = {ast.literal_eval(k): ast.unparse(v)
              for k, v in zip(assignment.value.keys, assignment.value.values)}
-    assert space["estimator__branch_filters"].startswith("EInt(50, 800)")
-    assert space["estimator__branch_units"].startswith("EInt(50, 800)")
-    assert space["estimator__fusion_units"].startswith("EInt(50, 600)")
+    assert space["estimator__branch_filters"].startswith("EInt(50, 1000)")
+    assert space["estimator__branch_units"].startswith("EInt(50, 1000)")
+    assert space["estimator__fusion_units"].startswith("EInt(50, 1000)")
     assert space["estimator__dense_units"].startswith("EInt(10, 600)")
-    assert space["estimator__static_units"].startswith("EInt(16, 128)")
+    assert space["estimator__static_units"].startswith("EInt(16, 500)")
     for key in (
         "estimator__extractor__filter_problematic_sequences",
         "estimator__adaptive_early_stopping",
@@ -245,3 +245,136 @@ def test_novelty_notebook_wide_unit_ranges_and_exposed_keys():
         assert key in space, key
     assert "estimator__candidate_failure_log" not in space
     assert len(space) == 231
+
+
+def _novelty_space():
+    import ast
+    import json
+    root = Path(__file__).resolve().parents[1]
+    notebook = json.loads((root / "notebooks/novelty_evolution_chain"
+                           / "multibranch-novelty-evolution.ipynb").read_text())
+    source = next("".join(c.get("source", [])) for c in notebook["cells"]
+                  if "EVOLUTIONARY_PARAM_SPACE = {" in "".join(c.get("source", [])))
+    assignment = next(n for n in ast.walk(ast.parse(source))
+                      if isinstance(n, ast.Assign)
+                      and any(isinstance(t, ast.Name)
+                              and t.id == "EVOLUTIONARY_PARAM_SPACE" for t in n.targets)
+                      and isinstance(n.value, ast.Dict))
+    space = {}
+    for k, v in zip(assignment.value.keys, assignment.value.values):
+        # ECat([...]) -> literal list; EInt(a, b) -> tuple
+        try:
+            space[ast.literal_eval(k)] = ast.literal_eval(v.args[0]) if v.args else None
+        except (ValueError, SyntaxError):
+            space[ast.literal_eval(k)] = None
+        if isinstance(v, ast.Call) and getattr(v.func, "id", "") == "EInt":
+            space[ast.literal_eval(k)] = tuple(ast.literal_eval(a) for a in v.args)
+    return root, space
+
+
+def test_novelty_sensor_combinations_twenty_each_and_valid_tokens():
+    """Keith 2 Jan: max 20 combos/sensor incl. None, raw, all-together.
+
+    Tokens must be subsets of the extractor's allowed sets in src/utils.py
+    (acc/thm literals in _modes, ROTATION_MODE_SET, TOF_MODE_SET).
+    """
+    import ast
+    import re
+    root, space = _novelty_space()
+    utils_src = (root / "src/utils.py").read_text()
+    allowed = {}
+    for name in ("ROTATION_MODE_SET", "TOF_MODE_SET"):
+        allowed[name] = set(ast.literal_eval(
+            re.search(rf"{name} = (\{{[^}}]+\}})", utils_src).group(1)))
+    allowed["acc"] = set(ast.literal_eval(re.search(
+        r'_pipe_modes\(self\.acc_modes, (\{[^}]+\})', utils_src).group(1)))
+    allowed["thm"] = set(ast.literal_eval(re.search(
+        r'_pipe_modes\(self\.thm_modes, (\{[^}]+\})', utils_src).group(1)))
+    checks = {
+        "estimator__extractor__acc_modes": allowed["acc"],
+        "estimator__extractor__rotation_modes": allowed["ROTATION_MODE_SET"],
+        "estimator__extractor__tof_modes": allowed["TOF_MODE_SET"],
+        "estimator__extractor__thm_modes": allowed["thm"],
+    }
+    for key, tokens_allowed in checks.items():
+        combos = space[key]
+        assert len(combos) == 20, key
+        assert len({str(c) for c in combos}) == 20, key
+        assert None in combos and "raw" in combos, key
+        # all-together combo present
+        assert any(c and set(c.split("|")) == tokens_allowed for c in combos), key
+        for combo in combos:
+            if combo is not None:
+                assert set(combo.split("|")) <= tokens_allowed, (key, combo)
+    assert space["estimator__attention_heads"] == (1, 8)
+    # None can show phenotypically: preset/orientation/magnitudes open
+    assert space["estimator__extractor__imu_feature_preset"] == [None, "public_core"]
+    assert space["estimator__extractor__orientation_features"] == [False, True]
+
+
+def test_novelty_descriptor_distinguishes_sensor_none():
+    from novelty_evolution_utils import behaviour_descriptor
+    base = make_params()
+    none_params = dict(base, **{
+        "estimator__extractor__acc_modes": None,
+        "estimator__extractor__rotation_modes": None,
+        "estimator__extractor__tof_modes": None,
+        "estimator__extractor__thm_modes": None})
+    raw_params = dict(base, **{
+        "estimator__extractor__acc_modes": "raw",
+        "estimator__extractor__rotation_modes": "raw",
+        "estimator__extractor__tof_modes": "raw",
+        "estimator__extractor__thm_modes": "raw"})
+    archs, fams = ["conv1d"], ["tsfel"]
+    d_none = behaviour_descriptor(none_params, archs, fams, 1)
+    d_raw = behaviour_descriptor(raw_params, archs, fams, 1)
+    assert d_none.shape == d_raw.shape
+    assert not np.allclose(d_none, d_raw)
+
+
+def test_novelty_signal_descriptor_expansion_valid():
+    """Keith 2 Jan: descriptors expanded; every choice validates.
+
+    Baseline band (2, 50) first, bands chopped to 50 reusing old
+    grid/default/tsfresh/STFT definitions found in repo notebooks/src.
+    Nyquist stays 'clip': 'error' would invalidate band hi=50 on
+    20 Hz thermopile/ToF descriptor branches.
+    """
+    import itertools
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from base_utils import SignalDescriptorOptions
+    root, space = _novelty_space()
+    pre = "estimator__extractor__signal_descriptors__"
+    choices = {k[len(pre):]: v for k, v in space.items() if k.startswith(pre)}
+    assert len(choices["motion_stats"]) == 20
+    assert len(choices["spectral_stats"]) == 20
+    assert choices["periodicity"] == [None, "acf", "acf_harmonic_checked",
+                                       "acf_cadence", "acf_parabolic_fundamental"]
+    assert choices["quality"] == [None, "report", "features"]
+    assert choices["signal"] == ["raw", "linear", "angular_speed"]
+    assert choices["detrend"] == ["constant", "linear"]
+    assert choices["nyquist_policy"] == ["clip"]
+    assert choices["band"][0] == (2, 50)
+    assert (0.5, 15.0) in choices["band"] and (0.5, 8.0) in choices["band"]
+    assert choices["bands"][0][-1] == (40, 50)
+    assert ((0.5, 2.0), (2.0, 4.0), (4.0, 8.0), (8.0, 15.0)) in choices["bands"]
+    assert ((0.5, 1), (1, 2), (2, 3), (3, 5), (5, 8), (8, 12),
+            (12, 20), (20, 50)) in choices["bands"]
+    assert (1.2, 3.5) in choices["cadence_band"]
+    assert space["estimator__extractor__tsfresh_fft_bands"] == choices["bands"]
+    base = dict(motion_stats="full", periodicity="acf_harmonic_checked",
+                spectral_stats="peak_fraction|peak_neighbourhood_fraction|"
+                               "band_fractions|entropy|peakedness",
+                quality="features")
+    for key, values in choices.items():
+        assert 1 <= len(values) <= 20, key
+        for value in values:
+            SignalDescriptorOptions(**{**base, key: value}).validate(100.0)
+            SignalDescriptorOptions(**{**base, key: value}).validate(20.0)
+    for per, cad, band in itertools.product(
+            choices["periodicity"], choices["cadence_band"], choices["band"]):
+        SignalDescriptorOptions(
+            periodicity=per, cadence_band=cad, band=band,
+            spectral_stats="band_fractions",
+            bands=choices["bands"][0]).validate(100.0)
