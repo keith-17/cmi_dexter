@@ -378,3 +378,72 @@ def test_novelty_signal_descriptor_expansion_valid():
             periodicity=per, cadence_band=cad, band=band,
             spectral_stats="band_fractions",
             bands=choices["bands"][0]).validate(100.0)
+
+
+def test_novelty_static_and_time_domain_expansion():
+    """Keith 2 Jan: static channels + time domain, all options available."""
+    root, space = _novelty_space()
+    pre = "estimator__extractor__"
+    channels = space[pre + "static_channels"]
+    assert len(channels) == 20 and len({str(c) for c in channels}) == 20
+    assert None in channels
+    sources = {"acc_mag", "lin_mag", "ang_speed", "thm_mean", "tof_mean"}
+    for single in sources:
+        assert single in channels
+    assert any(c and set(c.split("|")) == sources for c in channels)
+    for combo in channels:
+        if combo is not None:
+            assert set(combo.split("|")) <= sources
+    # all STATIC_BACKENDS except 'none' (duplicate phenotype of None)
+    assert space[pre + "static_backend"] == [
+        None, "tsfel", "tsfresh", "catch22", "tsflex", "seglearn", "sktime"]
+    assert space[pre + "static_clip"] == [None, 3.0, 5.0, 10.0, 20.0]
+    assert space["estimator__static_top_k"] == [None, 16, 32, 64, 128, 256]
+    domains = space[pre + "tsfel_domains"]
+    assert len(domains) == 16 and domains[0] is None  # None + 15 subsets
+    assert "statistical|temporal|spectral|fractal" in domains
+    assert "fractal" in domains and "statistical" in domains
+    assert space[pre + "tsfel_features"] == [
+        None, "all", "compact", "kinematic", "spectral_rich",
+        "fractal_complexity"]
+    assert space[pre + "tsfresh_profile"] == ["minimal", "efficient"]
+    # tsfresh fft bands already chopped to 50 (previous expansion)
+    assert space[pre + "tsfresh_fft_bands"][0][-1] == (40, 50)
+    assert len(space[pre + "tsfresh_fft_bands"]) == 10
+
+
+def test_repair_tsfel_preset_domain():
+    rng = np.random.default_rng(3)
+    base = make_params(backend="tsfel")
+    # spectral preset with statistical-only domains -> domain added
+    params = dict(base, **{
+        "estimator__extractor__tsfel_domains": "statistical",
+        "estimator__extractor__tsfel_features": "spectral_rich"})
+    repaired, repairs = repair_params(params, {}, rng, CONFIG)
+    assert repaired["estimator__extractor__tsfel_domains"] == \
+        "statistical|spectral"
+    assert repairs
+    # fractal preset with None domains (defaults stat/temp/spec) -> fractal added
+    params = dict(base, **{
+        "estimator__extractor__tsfel_domains": None,
+        "estimator__extractor__tsfel_features": "fractal_complexity"})
+    repaired, _ = repair_params(params, {}, rng, CONFIG)
+    assert repaired["estimator__extractor__tsfel_domains"] == \
+        "statistical|temporal|spectral|fractal"
+    # default features with fractal-only domains -> features 'all'
+    params = dict(base, **{
+        "estimator__extractor__tsfel_domains": "fractal",
+        "estimator__extractor__tsfel_features": None})
+    repaired, _ = repair_params(params, {}, rng, CONFIG)
+    assert repaired["estimator__extractor__tsfel_features"] == "all"
+    # valid combo and non-tsfel backend untouched
+    params = dict(base, **{
+        "estimator__extractor__tsfel_domains": "spectral",
+        "estimator__extractor__tsfel_features": "spectral_rich"})
+    repaired, repairs = repair_params(params, {}, rng, CONFIG)
+    assert repaired == params and repairs == []
+    params = dict(make_params(backend="catch22"), **{
+        "estimator__extractor__tsfel_domains": "statistical",
+        "estimator__extractor__tsfel_features": "spectral_rich"})
+    repaired, repairs = repair_params(params, {}, rng, CONFIG)
+    assert repaired == params and repairs == []

@@ -671,7 +671,51 @@ def repair_params(
                 )
                 repairs.append(f"{key}: clipped to descriptor bounds")
     repairs.extend(_repair_learning_rate(repaired, config))
+    repairs.extend(_repair_tsfel_preset_domain(repaired))
     return repaired, repairs
+
+
+# TSFEL feature preset -> a domain containing at least one of its features
+# (src/base_utils.py TSFEL_PRESETS / TSFEL_DEFAULT_FEATURES). A preset with
+# no feature in the chosen domains makes build_tsfel_config raise, so the
+# repair adds the preset's domain instead of invalidating the candidate.
+_TSFEL_PRESET_DOMAIN = {
+    "compact": "statistical",
+    "kinematic": "statistical",
+    "spectral_rich": "spectral",
+    "fractal_complexity": "fractal",
+}
+_TSFEL_DOMAIN_ORDER = ("statistical", "temporal", "spectral", "fractal")
+
+
+def _repair_tsfel_preset_domain(repaired: Dict[str, Any]) -> List[str]:
+    prefix = "estimator__extractor__"
+    if repaired.get(f"{prefix}static_backend") != "tsfel":
+        return []
+    features = repaired.get(f"{prefix}tsfel_features")
+    domains_value = repaired.get(f"{prefix}tsfel_domains")
+    # build_tsfel_config: None/empty domains default to these three.
+    domains = (
+        {part.strip() for part in str(domains_value).split("|") if part.strip()}
+        if domains_value
+        else {"statistical", "temporal", "spectral"}
+    )
+    if features is None:
+        # Default 16 features live in statistical/temporal/spectral; a
+        # fractal-only domain set would match none of them.
+        if domains <= {"fractal"}:
+            repaired[f"{prefix}tsfel_features"] = "all"
+            return [f"{prefix}tsfel_features: None -> 'all' "
+                    "(default features absent from fractal-only domains)"]
+        return []
+    required = _TSFEL_PRESET_DOMAIN.get(str(features))
+    if required is None or required in domains:
+        return []
+    domains.add(required)
+    new_value = "|".join(d for d in _TSFEL_DOMAIN_ORDER if d in domains)
+    repaired[f"{prefix}tsfel_domains"] = new_value
+    return [f"{prefix}tsfel_domains: {domains_value!r} -> {new_value!r} "
+            f"(preset {features!r} needs {required} domain)"]
 
 
 def _repair_learning_rate(
