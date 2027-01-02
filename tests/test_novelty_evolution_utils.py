@@ -199,3 +199,49 @@ def test_child_metadata_carries_parent_ids():
     )
     assert metadata["candidate_id"] == candidate_id(3, 17) == "g03p17"
     assert metadata["parent_ids"] == ["g02p01", "g02p09"]
+
+
+def test_novelty_notebook_wide_unit_ranges_and_exposed_keys():
+    """Keith 2 Jan: unit ranges genuinely wide; constructor keys exposed.
+
+    232 leaf constructor keys, evolution space exposes 231; only
+    estimator__candidate_failure_log (infra log path set by notebook)
+    is excluded.
+    """
+    import ast
+    import json
+
+    notebook = json.loads(
+        (Path(__file__).resolve().parents[1]
+         / "notebooks/novelty_evolution_chain"
+         / "multibranch-novelty-evolution.ipynb").read_text(encoding="utf-8"))
+    source = next(
+        "".join(cell.get("source", [])) for cell in notebook["cells"]
+        if "EVOLUTIONARY_PARAM_SPACE = {" in "".join(cell.get("source", [])))
+    assignment = next(
+        node for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "EVOLUTIONARY_PARAM_SPACE"
+                for t in node.targets)
+        and isinstance(node.value, ast.Dict))
+    space = {ast.literal_eval(k): ast.unparse(v)
+             for k, v in zip(assignment.value.keys, assignment.value.values)}
+    assert space["estimator__branch_filters"].startswith("EInt(50, 800)")
+    assert space["estimator__branch_units"].startswith("EInt(50, 800)")
+    assert space["estimator__fusion_units"].startswith("EInt(50, 600)")
+    assert space["estimator__dense_units"].startswith("EInt(10, 600)")
+    assert space["estimator__static_units"].startswith("EInt(16, 128)")
+    for key in (
+        "estimator__extractor__filter_problematic_sequences",
+        "estimator__adaptive_early_stopping",
+        "estimator__hopeless_abort_enabled",
+        "estimator__hopeless_abort_min_epochs",
+        "estimator__hopeless_abort_loss_factor",
+        "estimator__hopeless_abort_val_loss_threshold",
+        "estimator__use_fused_optimizer",
+        "estimator__use_torch_compile",
+        "estimator__torch_compile_mode",
+    ):
+        assert key in space, key
+    assert "estimator__candidate_failure_log" not in space
+    assert len(space) == 231
