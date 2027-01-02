@@ -3648,6 +3648,9 @@ class MultiBranchTSAINet(nn.Module):
         tst_res_attention: bool = True, tst_pre_norm: bool = False,
         tst_pe: Optional[str] = "zeros",
         rnn_bidirectional: bool = True,
+        aux_gesture_classes: int = 0,
+        aux_orientation_classes: int = 0,
+        aux_phase_classes: int = 0,
     ):
         super().__init__()
         self.branch_order = [name for name in MODALITIES if name in branch_specs]
@@ -3765,6 +3768,11 @@ class MultiBranchTSAINet(nn.Module):
             in_h = out_h
         head_blocks.append(nn.Linear(in_h, int(n_classes)))
         self.classifier = nn.Sequential(*head_blocks)
+        # Auxiliary heads (Keith 2 Jan 2027): small linear heads off the fused
+        # embedding. Training-only shaping; inference uses classifier only.
+        self.aux_gesture_head = nn.Linear(f_units, int(aux_gesture_classes)) if int(aux_gesture_classes) > 1 else None
+        self.aux_orientation_head = nn.Linear(f_units, int(aux_orientation_classes)) if int(aux_orientation_classes) > 1 else None
+        self.aux_phase_head = nn.Linear(f_units, int(aux_phase_classes)) if int(aux_phase_classes) > 1 else None
 
     def encode_with_branches(
         self, branches: Mapping[str, torch.Tensor], masks: Mapping[str, torch.Tensor],
@@ -3837,6 +3845,20 @@ class MultiBranchTSAINet(nn.Module):
     ) -> torch.Tensor:
         _, fused = self.encode_with_branches(branches, masks, present, static)
         return self.classifier(fused)
+
+    def forward_with_aux(
+        self, branches: Mapping[str, torch.Tensor], masks: Mapping[str, torch.Tensor],
+        present: torch.Tensor, static: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        _, fused = self.encode_with_branches(branches, masks, present, static)
+        aux_logits: Dict[str, torch.Tensor] = {}
+        if self.aux_gesture_head is not None:
+            aux_logits["gesture"] = self.aux_gesture_head(fused)
+        if self.aux_orientation_head is not None:
+            aux_logits["orientation"] = self.aux_orientation_head(fused)
+        if self.aux_phase_head is not None:
+            aux_logits["phase"] = self.aux_phase_head(fused)
+        return self.classifier(fused), aux_logits
 
 
 class MuonWithAuxAdam(torch.optim.Optimizer):
@@ -4033,6 +4055,13 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         primary_target: str = "bfrb",
         target_mode: str = "gesture",
         use_phase_mask_head: bool = False,
+        use_auxiliary_heads: bool = False,
+        use_gesture_auxiliary_head: bool = False,
+        use_orientation_auxiliary_head: bool = False,
+        use_phase_auxiliary_head: bool = False,
+        gesture_auxiliary_loss_weight: float = 0.2,
+        orientation_auxiliary_loss_weight: float = 0.2,
+        phase_auxiliary_loss_weight: float = 0.2,
         use_ema: bool = False,
         tta_mode: str = "none",
         max_candidate_seconds: Optional[float] = None,
@@ -4142,6 +4171,13 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.primary_target = primary_target
         self.target_mode = target_mode
         self.use_phase_mask_head = use_phase_mask_head
+        self.use_auxiliary_heads = use_auxiliary_heads
+        self.use_gesture_auxiliary_head = use_gesture_auxiliary_head
+        self.use_orientation_auxiliary_head = use_orientation_auxiliary_head
+        self.use_phase_auxiliary_head = use_phase_auxiliary_head
+        self.gesture_auxiliary_loss_weight = gesture_auxiliary_loss_weight
+        self.orientation_auxiliary_loss_weight = orientation_auxiliary_loss_weight
+        self.phase_auxiliary_loss_weight = phase_auxiliary_loss_weight
         self.use_ema = use_ema
         self.tta_mode = tta_mode
         self.max_candidate_seconds = max_candidate_seconds
@@ -4266,6 +4302,21 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.validate_pretraining_params()
         return self
 
+    def _auxiliary_head_enabled(self, head_name: str) -> bool:
+        # Master flag enables all three; individual flags enable one each.
+        if bool(getattr(self, "use_auxiliary_heads", False)):
+            return True
+        return bool(getattr(self, f"use_{head_name}_auxiliary_head", False))
+
+    def _auxiliary_sequence_labels(self, X: pd.DataFrame, y: Any, column: str) -> Optional[pd.Series]:
+        seq_col = self.extractor_.sequence_col
+        for frame in (y, X):
+            if isinstance(frame, pd.DataFrame) and column in frame.columns and seq_col in frame.columns:
+                return frame.groupby(frame[seq_col].astype(str), sort=False)[column].first().astype(str)
+            if isinstance(frame, pd.DataFrame) and column in frame.columns and len(frame) == len(X):
+                return pd.Series(frame[column].astype(str).to_numpy(), index=X[seq_col].astype(str)).groupby(level=0, sort=False).first()
+        return None
+
     def _build_net(
         self, branch_specs: Mapping[str, Tuple[int, int]], static_dim: int, n_classes: int,
     ) -> MultiBranchTSAINet:
@@ -4290,6 +4341,9 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             tst_d_ff_mult=self.tst_d_ff_mult, tst_attn_dropout=self.tst_attn_dropout,
             tst_res_attention=self.tst_res_attention, tst_pre_norm=self.tst_pre_norm,
             tst_pe=self.tst_pe, rnn_bidirectional=self.rnn_bidirectional,
+            aux_gesture_classes=int(getattr(self, "aux_gesture_classes_", 0)),
+            aux_orientation_classes=int(getattr(self, "aux_orientation_classes_", 0)),
+            aux_phase_classes=int(getattr(self, "aux_phase_classes_", 0)),
         ).to(self.device_)
 
     def _resolve_device(self) -> torch.device:
@@ -4532,6 +4586,57 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             if val_chunks is not None and len(val_chunks["sequence_ids"]) else None
         )
 
+        # Auxiliary-head targets (Keith 2 Jan 2027). Gesture = 18-class label,
+        # orientation = 4-class label, phase = behaviour at window position
+        # (move / at target / performs gesture). Missing column disables head.
+        self.aux_gesture_classes_ = 0
+        self.aux_orientation_classes_ = 0
+        self.aux_phase_classes_ = 0
+        aux_targets: Dict[str, np.ndarray] = {}
+        aux_loss_weights: Dict[str, float] = {}
+        train_seq_ids = pd.Series(train_chunks["sequence_ids"].astype(str))
+        for head_name, column, weight in (
+            ("gesture", "gesture", self.gesture_auxiliary_loss_weight),
+            ("orientation", "orientation", self.orientation_auxiliary_loss_weight),
+        ):
+            if self._auxiliary_head_enabled(head_name):
+                seq_labels = self._auxiliary_sequence_labels(X, y, column)
+                if seq_labels is not None and seq_labels.nunique() > 1:
+                    encoder = LabelEncoder().fit(seq_labels)
+                    mapped = train_seq_ids.map(seq_labels)
+                    if mapped.notna().all():
+                        aux_targets[head_name] = encoder.transform(mapped.astype(str)).astype(np.int64)
+                        setattr(self, f"aux_{head_name}_classes_", len(encoder.classes_))
+                        setattr(self, f"aux_{head_name}_encoder_", encoder)
+                        aux_loss_weights[head_name] = float(weight)
+                        print(f"  [auxiliary] {head_name} head on: {len(encoder.classes_)} classes, loss weight {float(weight)}", flush=True)
+        if self._auxiliary_head_enabled("phase") and isinstance(X, pd.DataFrame) and "behavior" in X.columns:
+            seq_col = self.extractor_.sequence_col
+            phase_map = {
+                "Relaxes and moves hand to target location": 0,
+                "Moves hand to target location": 0,
+                "Hand at target location": 1,
+                "Performs gesture": 2,
+            }
+            behavior_codes = X["behavior"].astype(str).map(phase_map).fillna(0).astype(np.int64)
+            behavior_by_sequence = {
+                str(seq_id): codes.to_numpy()
+                for seq_id, codes in behavior_codes.groupby(X[seq_col].astype(str), sort=False)
+            }
+            win_starts = np.asarray(train_chunks.get("window_starts_s", np.zeros(len(train_seq_ids))), dtype=np.float64)
+            seq_durations = np.maximum(np.asarray(train_chunks.get("sequence_durations_s", np.ones(len(train_seq_ids))), dtype=np.float64), 1e-6)
+            phase_targets = np.zeros(len(train_seq_ids), dtype=np.int64)
+            for window_index, seq_id in enumerate(train_seq_ids):
+                codes = behavior_by_sequence.get(str(seq_id))
+                if codes is not None and len(codes):
+                    position = int(np.clip(win_starts[window_index] / seq_durations[window_index], 0.0, 0.999) * len(codes))
+                    phase_targets[window_index] = int(codes[position])
+            if len(np.unique(phase_targets)) > 1:
+                aux_targets["phase"] = phase_targets
+                self.aux_phase_classes_ = 3
+                aux_loss_weights["phase"] = float(self.phase_auxiliary_loss_weight)
+                print(f"  [auxiliary] phase head on: 3 classes, loss weight {float(self.phase_auxiliary_loss_weight)}", flush=True)
+
         branch_specs = {
             name: (arr.shape[1], arr.shape[2])
             for name, arr in train_chunks["branches"].items()
@@ -4712,11 +4817,21 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                     b_y2 = b_y[perm]
 
                 phase_prediction = None
+                aux_logits: Dict[str, torch.Tensor] = {}
                 with _autocast(self.device_):
                     if phase_head is not None:
                         _, fused = self.model_.encode_with_branches(b_branches, b_masks, b_present, b_static)
                         logits = self.model_.classifier(fused)
                         phase_prediction = phase_head(fused).squeeze(-1)
+                        if aux_targets:
+                            if self.model_.aux_gesture_head is not None:
+                                aux_logits["gesture"] = self.model_.aux_gesture_head(fused)
+                            if self.model_.aux_orientation_head is not None:
+                                aux_logits["orientation"] = self.model_.aux_orientation_head(fused)
+                            if self.model_.aux_phase_head is not None:
+                                aux_logits["phase"] = self.model_.aux_phase_head(fused)
+                    elif aux_targets:
+                        logits, aux_logits = self.model_.forward_with_aux(b_branches, b_masks, b_present, b_static)
                     else:
                         logits = self.model_(b_branches, b_masks, b_present, b_static)
                 logits = logits.float()
@@ -4727,6 +4842,12 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
                         phase_prediction.float(), phase_target)
 
                 loss = lam * criterion(logits, b_y) + (1.0 - lam) * criterion(logits, b_y2) if lam < 1.0 else criterion(logits, b_y)
+                for aux_name, aux_logit in aux_logits.items():
+                    aux_target = torch.as_tensor(aux_targets[aux_name][idx], dtype=torch.long, device=self.device_)
+                    aux_loss = nn.functional.cross_entropy(aux_logit.float(), aux_target)
+                    if lam < 1.0:
+                        aux_loss = lam * aux_loss + (1.0 - lam) * nn.functional.cross_entropy(aux_logit.float(), aux_target[perm])
+                    loss = loss + aux_loss_weights[aux_name] * aux_loss
                 if phase_loss is not None:
                     loss = loss + 0.1 * phase_loss.float()
                 scaler.scale(loss).backward()
@@ -5218,6 +5339,10 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         static_dim = int(cfg["static_dim"])
         est.branch_specs_ = branch_specs
         est.static_dim_ = static_dim
+        for head_name in ("gesture", "orientation", "phase"):
+            weight_key = f"aux_{head_name}_head.weight"
+            setattr(est, f"aux_{head_name}_classes_",
+                    int(payload["state_dict"][weight_key].shape[0]) if weight_key in payload["state_dict"] else 0)
         est.model_ = est._build_net(branch_specs, static_dim, len(classes))
         est.model_.load_state_dict({k: v.to(est.device_) for k, v in payload["state_dict"].items()}, strict=True)
         est.model_.eval()
