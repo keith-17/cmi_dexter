@@ -3625,6 +3625,54 @@ class ModalityBranch(nn.Module):
         return out * present.unsqueeze(-1).to(out.dtype)
 
 
+class SpectrogramBranch(nn.Module):
+    """Vibration spectrogram branch: torch.stft on IMU channels + small 2D CNN.
+
+    Hyperparameters are search genes (Keith 2 Jan 2027). Input (B, T, C),
+    output (B, out_dim) added to the fused embedding.
+    """
+
+    def __init__(self, out_dim: int, *, n_fft: int = 64, hop_length: int = 16,
+                 filters: int = 32, depth: int = 2, kernel_size: int = 3,
+                 dropout: float = 0.1, channels: int = 3, log_scale: bool = True,
+                 activation: str = "gelu"):
+        super().__init__()
+        self.n_fft = max(8, int(n_fft))
+        self.hop_length = max(1, min(int(hop_length), self.n_fft))
+        self.channels = max(1, int(channels))
+        self.log_scale = bool(log_scale)
+        self.register_buffer("stft_window", torch.hann_window(self.n_fft), persistent=False)
+        blocks: List[nn.Module] = []
+        in_channels = self.channels
+        for _ in range(max(1, int(depth))):
+            blocks.extend([
+                nn.Conv2d(in_channels, int(filters), int(kernel_size), padding=int(kernel_size) // 2),
+                nn.BatchNorm2d(int(filters)),
+                _make_activation(activation),
+                nn.Dropout2d(float(dropout)) if dropout > 0 else nn.Identity(),
+            ])
+            in_channels = int(filters)
+        self.cnn = nn.Sequential(*blocks)
+        self.projection = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(in_channels, int(out_dim)),
+        )
+
+    def forward(self, imu: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        signal = imu[:, :, :self.channels].transpose(1, 2) * mask.unsqueeze(1).to(imu.dtype)
+        batch, channels, length = signal.shape
+        if length < self.n_fft:
+            signal = nn.functional.pad(signal, (0, self.n_fft - length))
+        spectrum = torch.stft(
+            signal.reshape(batch * channels, -1), n_fft=self.n_fft,
+            hop_length=self.hop_length, window=self.stft_window.to(signal.dtype),
+            return_complex=True,
+        )
+        magnitude = spectrum.abs().reshape(batch, channels, spectrum.shape[1], spectrum.shape[2])
+        if self.log_scale:
+            magnitude = torch.log1p(magnitude)
+        return self.projection(self.cnn(magnitude.float()))
+
+
 class MultiBranchTSAINet(nn.Module):
     """Multimodal tsai network fusing IMU (100 Hz), Thermopile (20 Hz), ToF (20 Hz), and Static features."""
 
@@ -3651,6 +3699,15 @@ class MultiBranchTSAINet(nn.Module):
         aux_gesture_classes: int = 0,
         aux_orientation_classes: int = 0,
         aux_phase_classes: int = 0,
+        use_spectrogram_branch: bool = False,
+        spectrogram_n_fft: int = 64,
+        spectrogram_hop_length: int = 16,
+        spectrogram_filters: int = 32,
+        spectrogram_depth: int = 2,
+        spectrogram_kernel_size: int = 3,
+        spectrogram_dropout: float = 0.1,
+        spectrogram_channels: int = 3,
+        spectrogram_log_scale: bool = True,
     ):
         super().__init__()
         self.branch_order = [name for name in MODALITIES if name in branch_specs]
@@ -3773,6 +3830,15 @@ class MultiBranchTSAINet(nn.Module):
         self.aux_gesture_head = nn.Linear(f_units, int(aux_gesture_classes)) if int(aux_gesture_classes) > 1 else None
         self.aux_orientation_head = nn.Linear(f_units, int(aux_orientation_classes)) if int(aux_orientation_classes) > 1 else None
         self.aux_phase_head = nn.Linear(f_units, int(aux_phase_classes)) if int(aux_phase_classes) > 1 else None
+        self.spectrogram_branch = (
+            SpectrogramBranch(
+                f_units, n_fft=spectrogram_n_fft, hop_length=spectrogram_hop_length,
+                filters=spectrogram_filters, depth=spectrogram_depth,
+                kernel_size=spectrogram_kernel_size, dropout=spectrogram_dropout,
+                channels=spectrogram_channels, log_scale=spectrogram_log_scale,
+                activation=activation,
+            ) if use_spectrogram_branch and "imu" in branch_specs else None
+        )
 
     def encode_with_branches(
         self, branches: Mapping[str, torch.Tensor], masks: Mapping[str, torch.Tensor],
@@ -3837,6 +3903,8 @@ class MultiBranchTSAINet(nn.Module):
             gated_sum = (stacked * gates.unsqueeze(-1)).sum(dim=1) / gates.sum(dim=1, keepdim=True).clamp_min(1e-6)
             fused = self.fusion_proj(gated_sum)
 
+        if self.spectrogram_branch is not None and "imu" in branches:
+            fused = fused + self.spectrogram_branch(branches["imu"], masks["imu"])
         return embs, fused
 
     def forward(
@@ -4062,6 +4130,15 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         gesture_auxiliary_loss_weight: float = 0.2,
         orientation_auxiliary_loss_weight: float = 0.2,
         phase_auxiliary_loss_weight: float = 0.2,
+        use_spectrogram_branch: bool = False,
+        spectrogram_n_fft: int = 64,
+        spectrogram_hop_length: int = 16,
+        spectrogram_filters: int = 32,
+        spectrogram_depth: int = 2,
+        spectrogram_kernel_size: int = 3,
+        spectrogram_dropout: float = 0.1,
+        spectrogram_channels: int = 3,
+        spectrogram_log_scale: bool = True,
         use_ema: bool = False,
         tta_mode: str = "none",
         max_candidate_seconds: Optional[float] = None,
@@ -4178,6 +4255,15 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
         self.gesture_auxiliary_loss_weight = gesture_auxiliary_loss_weight
         self.orientation_auxiliary_loss_weight = orientation_auxiliary_loss_weight
         self.phase_auxiliary_loss_weight = phase_auxiliary_loss_weight
+        self.use_spectrogram_branch = use_spectrogram_branch
+        self.spectrogram_n_fft = spectrogram_n_fft
+        self.spectrogram_hop_length = spectrogram_hop_length
+        self.spectrogram_filters = spectrogram_filters
+        self.spectrogram_depth = spectrogram_depth
+        self.spectrogram_kernel_size = spectrogram_kernel_size
+        self.spectrogram_dropout = spectrogram_dropout
+        self.spectrogram_channels = spectrogram_channels
+        self.spectrogram_log_scale = spectrogram_log_scale
         self.use_ema = use_ema
         self.tta_mode = tta_mode
         self.max_candidate_seconds = max_candidate_seconds
@@ -4344,6 +4430,15 @@ class MultiBranchTSAIClassifier(PretrainingAndSSLMixin, BaseSequenceClassifier):
             aux_gesture_classes=int(getattr(self, "aux_gesture_classes_", 0)),
             aux_orientation_classes=int(getattr(self, "aux_orientation_classes_", 0)),
             aux_phase_classes=int(getattr(self, "aux_phase_classes_", 0)),
+            use_spectrogram_branch=bool(getattr(self, "use_spectrogram_branch", False)),
+            spectrogram_n_fft=int(getattr(self, "spectrogram_n_fft", 64)),
+            spectrogram_hop_length=int(getattr(self, "spectrogram_hop_length", 16)),
+            spectrogram_filters=int(getattr(self, "spectrogram_filters", 32)),
+            spectrogram_depth=int(getattr(self, "spectrogram_depth", 2)),
+            spectrogram_kernel_size=int(getattr(self, "spectrogram_kernel_size", 3)),
+            spectrogram_dropout=float(getattr(self, "spectrogram_dropout", 0.1)),
+            spectrogram_channels=int(getattr(self, "spectrogram_channels", 3)),
+            spectrogram_log_scale=bool(getattr(self, "spectrogram_log_scale", True)),
         ).to(self.device_)
 
     def _resolve_device(self) -> torch.device:
